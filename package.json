@@ -1,0 +1,26 @@
+{
+  "name": "aiomne-webui",
+  "private": true,
+  "license": "MIT",
+  "version": "0.1.0",
+  "description": "Standalone AIOmne Web UI for AI sessions and machine management.",
+  "type": "module",
+  "workspaces": [
+    "packages/protocol",
+    "packages/client",
+    "apps/web"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "tsc -p apps/web/tsconfig.json --noEmit",
+    "dev:web": "npm run dev -w @aiomne/web",
+    "preview": "npm run preview -w @aiomne/web"
+  },
+  "devDependencies": {
+    "@types/node": "^22.7.0",
+    "typescript": "^5.6.0"
+  }
+}

@@ -1,0 +1,250 @@
+/* Host controls and telemetry. Keep these rules scoped to the Machines section. */
+.layout.machines {
+  --gutter: clamp(18px, 2.2vw, 36px);
+  --series-cpu: #82aaff;
+  --series-mem: #54d7b2;
+  grid-template-columns: clamp(238px, 20vw, 302px) minmax(0, 1fr);
+  font-size: 13px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.machines aside { padding: 0; background: var(--bg-2); min-height: 0; min-width: 0; overflow: hidden; }
+.machines #hosts { min-height: 0; padding: 0 12px 12px; overflow-y: auto; scrollbar-width: thin; }
+.machines .machine-list-title, .machines .machine-room {
+  display: flex; align-items: center; gap: 10px; padding: 23px 10px 16px;
+  color: var(--text); font-size: 14px; font-weight: 600;
+}
+.machines .machine-list-title span {
+  font-size: 12px; color: var(--dim); padding: 0 7px; border-radius: 5px; background: var(--bg-4);
+}
+.machines .machine-room {
+  margin: auto 0 0; padding: 16px 22px; border-top: 1px solid var(--line);
+  color: var(--dim); font-weight: 400; font-size: 12px;
+}
+.machines .host {
+  display: flex; align-items: center; flex-direction: row; gap: 13px; padding: 13px 12px;
+  border: 0; border-radius: 8px; margin: 0 0 4px; color: var(--text);
+}
+.machines .host:hover { background: var(--bg-3); }
+.machines .host.on { background: color-mix(in srgb, var(--accent) 12%, var(--bg-2)); }
+.machines .machine-icon { position: relative; flex: none; display: flex; color: var(--dim); }
+.machines .host.on :is(.machine-icon, .name) { color: var(--accent); }
+.machines .machine-icon .dot { position: absolute; right: -2px; bottom: 0; box-shadow: 0 0 0 2px var(--bg-2); }
+.machines .machine-copy { min-width: 0; display: grid; gap: 4px; }
+.machines .host .name { font-size: 14px; font-weight: 600; }
+.machines .host .meta { font-size: 12px; line-height: 1.5; }
+.machines main { background: var(--bg); min-width: 0; container-type: inline-size; }
+.machines .machine-heading {
+  display: flex; align-items: center; gap: 14px; padding: 22px var(--gutter) 8px;
+}
+.machines .machine-heading h1 { margin: 0; font-size: 21px; font-weight: 620; letter-spacing: -.35px; }
+.machines .machine-platform { color: var(--dim); font-size: 12px; white-space: nowrap; }
+.machines .machine-access {
+  font-size: 12px; flex: none; border: 1px solid var(--line-2); padding: 3px 9px; color: var(--dim);
+  border-radius: 6px; margin-left: auto;
+}
+.machines .machine-access.edit { color: var(--ok); border-color: color-mix(in srgb, var(--ok) 30%, transparent); }
+.machines .machine-access.bypass { color: var(--warn); }
+.machines .tabs {
+  padding: 0 var(--gutter); gap: clamp(20px, 2.5vw, 38px);
+  border-bottom: 1px solid var(--line); flex-wrap: nowrap;
+}
+.machines .tab {
+  display: inline-flex; align-items: center; justify-content: center; flex: none; gap: 8px;
+  border: none; background: transparent; padding: 13px 2px 12px; font-size: 14px;
+  color: var(--dim); border-bottom: 2px solid transparent; border-radius: 0;
+}
+.machines .tab:hover { color: var(--text); }
+.machines .tab.on { font-weight: 550; color: var(--accent); border-bottom-color: currentColor; }
+.machines .machine-empty { display: grid; justify-items: center; gap: 12px; text-align: center; padding: 12vh 28px; color: var(--dim); }
+.machines .machine-empty strong { font-size: 17px; color: var(--text); }
+.machines .pane { min-width: 0; padding: 24px var(--gutter); gap: 18px; }
+.machines .ov-top, .machines .ov-bottom { gap: inherit; flex: none; }
+.machines .ov-top { grid-template-columns: minmax(0, 1.86fr) minmax(304px, 1fr); }
+.machines .ov-bottom { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.machines .card {
+  padding: clamp(16px, 1.45vw, 24px); background: var(--bg-2); border: 1px solid var(--line);
+  border-radius: 11px; box-shadow: none; min-width: 0;
+}
+.machines .card-h {
+  min-height: 24px; font-size: 14px; font-weight: 600; color: var(--text);
+  letter-spacing: 0; margin-bottom: 18px; text-transform: none;
+}
+.machines .machine-card-title { display: inline-flex; gap: 9px; align-items: center; }
+.machines .machine-card-title svg { color: var(--dim); }
+.machines .card-h .right, .machines .card-h .muted { font-size: 12px; font-weight: 400; }
+.machines .card-h .dot { box-shadow: none; animation: none; }
+.machines #ov-refresh { padding: 6px; margin-left: 3px; }
+.machines .live-card .card-h { margin-bottom: 10px; }
+.machines .legend { gap: 36px; font-size: 13px; margin: 0 0 14px; }
+.machines .legend span { display: inline-flex; align-items: center; gap: 8px; }
+.machines .legend b { font-size: 22px; letter-spacing: -.45px; font-weight: 600; }
+.machines .sw { width: 8px; height: 8px; margin: 0; border-radius: 50%; }
+.machines .sw.cpu, .machines .core i { background: var(--series-cpu); }
+.machines .sw.mem, .machines .meter i { background: var(--series-mem); }
+.machines .chart-wrap { height: clamp(180px, 24vh, 320px); min-width: 0; margin: 0; }
+.machines .chart-wrap canvas { max-width: 100%; }
+.machines .cores-row {
+  height: 40px; align-items: center; border-top: 1px solid var(--line);
+  padding-top: 14px; margin-top: 16px; gap: 15px; color: var(--dim); font-size: 12px;
+}
+.machines .cores { height: 22px; gap: 4px; }
+.machines .core { max-width: 24px; }
+.machines .kv { grid-template-columns: 70px minmax(0, 1fr); gap: 10px 16px; line-height: 1.5; font-size: 13px; }
+.machines .kv dd { text-align: right; }
+.machines .machine-system {
+  display: flex; flex-direction: column;
+}
+.machines #ov-sys { flex: 1; display: flex; flex-direction: column; gap: 16px; }
+.machines .machine-caps { padding-top: 12px; border-top: 1px solid var(--line); margin-top: auto; }
+.machines .machine-caps summary {
+  display: inline-flex; align-items: center; gap: 5px; list-style: none; color: var(--dim);
+  cursor: pointer; font-size: 12px;
+}
+.machines .machine-caps summary:hover { color: var(--text); }
+.machines .machine-caps[open] summary svg { transform: rotate(90deg); }
+.machines .machine-caps .cap { font-size: 11px; border-radius: 5px; padding: 2px 6px; }
+.machines .metric-big { font-size: 21px; font-weight: 600; margin: 0 0 14px; }
+.machines .metric-big small, .machines .machine-net small { font-size: 13px; color: var(--dim); font-weight: 400; }
+.machines .kv.compact { grid-template-columns: auto minmax(0, 1fr); font-size: 12px; gap: 8px; }
+.machines .meter { height: 5px; margin-bottom: 15px; }
+.machines .disk { margin-bottom: 16px; }
+.machines .disk:last-child { margin-bottom: 0; }
+.machines .disk .meter { margin: 6px 0 4px; }
+.machines .disk .meter i { background: var(--series-cpu); }
+.machines .disk-h { font-size: 13px; }
+.machines .disk-h b { font-weight: 500; }
+.machines .disk .muted { font-size: 12px; }
+.machines .machine-net { display: grid; gap: 12px; }
+.machines .machine-net div { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px; }
+.machines .machine-net b { font-size: 18px; text-align: right; font-weight: 550; }
+.machines .machine-net div + div { border-top: 1px solid var(--line); padding-top: 12px; }
+
+/* Tool panels share the same rhythm and compact, accessible action targets. */
+.machines .ghost { display: inline-flex; align-items: center; justify-content: center; gap: 7px; padding: 7px 12px; }
+.machines .ghost.sm { padding: 5px 9px; font-size: 12px; }
+.machines .filter { padding: 8px 11px; max-width: 340px; width: 35%; font-size: 13px; }
+.machines table.tbl :is(th, td) { padding: 10px 13px; }
+.machines table.tbl th { font-size: 12px; letter-spacing: 0; }
+.machines table.tbl th.sorted::after { content: " ↓"; }
+.machines .bar.mem i { background: var(--series-mem); }
+.machines .filter:focus-visible, .machines button:focus-visible, .machines summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.machines .tbl .controls { gap: 6px; }
+.machines .tbl .cmd { max-width: clamp(120px, 20vw, 460px); }
+.machines #svc-table td:not(.num) { overflow-wrap: anywhere; }
+.machines .tbl td.dim, .machines .tbl td .muted { color: var(--dim); }
+.machines #proc-table td:first-child .muted { white-space: nowrap; }
+.machines .keys { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.machines .files-toolbar input, .machines .files-list-wrap, .machines .editor { min-width: 0; }
+.machines .files-split { grid-template-columns: minmax(290px, 32%) minmax(0, 1fr); }
+.machines .files-list-wrap .card-h { margin: 0; font-size: 12px; }
+.machines #fs-count { flex: none; }
+.machines .file-row { padding: 9px 8px; }
+.machines .file-row.on { background: color-mix(in srgb, var(--accent) 12%, var(--bg-2)); }
+.machines .file-row .ico { display: inline-flex; width: 16px; color: var(--dim); }
+.machines .file-row[data-dir="1"] .ico { color: var(--accent); }
+.machines .editor-bar { min-width: 0; }
+.machines .editor-bar .mono { min-width: 0; }
+.machines #fs-editor { background: var(--bg); padding: 16px; }
+.machines .editor-foot { min-width: 0; }
+.machines .editor-foot span { overflow-wrap: anywhere; }
+@container (max-width: 960px) {
+  .machines .ov-bottom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .machines .ov-top { grid-template-columns: minmax(0, 1.3fr) minmax(280px, 1fr); }
+  .machines .legend { gap: 18px; }
+  .machines .legend b { font-size: 18px; }
+  .machines table.tbl :is(th, td) { padding: 10px 7px; }
+  .machines .tbl .bar { display: none; }
+  .machines .tbl .cmd { max-width: 120px; }
+  .machines .tbl .pname { max-width: 135px; }
+}
+@container (max-width: 740px) {
+  .machines .ov-top, .machines .files-split { grid-template-columns: minmax(0, 1fr); }
+  .machines .files-split { grid-template-rows: minmax(0, 2fr) minmax(0, 3fr); }
+  .machines .pane { padding-block: 14px; gap: 12px; }
+  .machines .tab { font-size: 13px; gap: 6px; padding: 12px 3px; }
+  .machines .tabs { gap: 8px; justify-content: space-between; }
+  .machines .toolbar { gap: 8px; }
+  .machines .filter { min-width: 0; max-width: none; flex: 1; }
+  .machines .toolbar .spacer { display: none; }
+  .machines .term-bar { gap: 6px; }
+  .machines .keys { gap: 5px; }
+  .machines .keys .ghost.sm { padding: 6px 8px; }
+  .machines .files-toolbar .row { min-width: 0; }
+  .machines .files-toolbar { flex-direction: column; align-items: stretch; }
+  .machines .editor-bar { flex-wrap: wrap; gap: 6px; padding: 6px 8px; }
+  .machines .editor-bar .mono { flex: 1; max-width: none; }
+  .machines .editor-bar .spacer { display: none; }
+  .machines .editor-foot { display: none; }
+  .machines .editor-foot:has(#fs-msg:not(:empty)) { display: flex; }
+  .machines .editor-foot span:last-child { display: none; }
+  .machines .term-host { min-height: 0; }
+
+  /* Put secondary fields below the name on narrow screens, preserving both sort buttons. */
+  .machines .table-wrap .tbl, .machines .tbl :is(thead, tbody) { display: block; }
+  .machines .tbl thead { position: sticky; top: 0; z-index: 1; background: var(--bg-3); }
+  .machines .tbl tr {
+    display: grid; align-items: center; gap: 5px 8px; padding: 10px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .machines .table-wrap .tbl :is(th, td) {
+    padding: 0; border: 0; min-width: 0; max-width: none; position: static;
+  }
+  .machines .tbl th { font-size: 12px; }
+  .machines .tbl tr:has([colspan]) td { grid-column: 1 / -1; }
+  .machines #proc-table tr { grid-template-columns: minmax(0, 1fr) 49px 60px 46px; }
+  .machines #proc-table tr > :nth-child(2) { grid-area: 1 / 1; font-weight: 550; }
+  .machines #proc-table tr > :nth-child(3) { grid-area: 1 / 2; }
+  .machines #proc-table tr > :nth-child(4) { grid-area: 1 / 3; }
+  .machines #proc-table tr > :nth-child(8) { grid-area: 1 / 4 / 3; }
+  .machines #proc-table th:nth-child(8) { grid-row: 1; }
+  .machines #proc-table th:is(:first-child, :nth-child(n+5):nth-child(-n+7)) { display: none; }
+  .machines #proc-table td:first-child:not([colspan]) {
+    grid-area: 2 / 1; color: var(--dim); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .machines #proc-table td:first-child:not([colspan])::before { content: 'PID '; }
+  .machines #proc-table td:is(:nth-child(5), :nth-child(6)) {
+    font-size: 11px; text-align: right; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .machines #proc-table td:nth-child(7) { grid-column: 1 / -1; font-size: 11px; }
+  .machines #svc-table tr { grid-template-columns: minmax(0, 1fr) auto; }
+  .machines #svc-table th:nth-child(n+3) { display: none; }
+  .machines #svc-table tr > :nth-child(2) { text-align: right; }
+  .machines #svc-table td:nth-child(3) { grid-area: 3 / 1; font-size: 11.5px; }
+  .machines #svc-table td:nth-child(3)::before { content: '启动类型 · '; }
+  .machines #svc-table td:nth-child(4) { grid-area: 2 / 1 / auto / -1; }
+  .machines #svc-table td:nth-child(5) { grid-area: 3 / 2; }
+}
+@media (max-width: 820px) {
+  .layout.machines { --gutter: 14px; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .layout.machines aside { border: 0; border-bottom: 1px solid var(--line); max-height: none; }
+  .machines #hosts { display: flex; overflow-x: auto; gap: 6px; padding: 8px var(--gutter); scrollbar-width: none; }
+  .machines .machine-room, .machines .machine-list-title, .machines .machine-copy .meta { display: none; }
+  .machines .host { flex: none; margin: 0; width: auto; max-width: 70vw; gap: 10px; padding: 9px 11px; }
+  .machines .host .name { font-size: 13px; }
+  .machines .machine-heading { padding-block: 12px 0; gap: 8px; }
+  .machines .machine-heading h1 { font-size: 17px; }
+  .machines .machine-access { font-size: 11px; }
+  .machines .file-row .factions { display: flex; }
+  .machines .chart-wrap { height: 170px; }
+}
+@container (max-width: 540px) {
+  .machines .ov-bottom { grid-template-columns: minmax(0, 1fr); }
+  .machines .ov { display: grid; grid-auto-rows: max-content; grid-template-columns: minmax(0, 1fr); }
+  .machines .ov-top, .machines .ov-bottom { display: contents; }
+  .machines .machine-system { order: 1; }
+  .machines .card-h { margin-bottom: 12px; }
+  .machines .machine-net { grid-template-columns: 1fr 1fr; }
+  .machines .machine-net div { display: flex; flex-direction: column; align-items: start; gap: 3px; }
+  .machines .machine-net div + div { border-top: 0; border-left: 1px solid var(--line); padding: 0 0 0 16px; }
+}
+@container (max-width: 360px) {
+  .machines .tab svg, .machines .machine-platform { display: none; }
+  .machines .legend { gap: 14px; }
+  .machines .legend span { gap: 6px; }
+  .machines .term-bar .ghost.sm { padding: 5px 7px; }
+  .machines #term-dims { display: none; }
+  .machines .toolbar .ghost { padding: 7px; }
+  .machines .toolbar .ghost svg { display: none; }
+  .machines .tbl tr { column-gap: 5px; padding: 9px; }
+}

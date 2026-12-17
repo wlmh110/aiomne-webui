@@ -1,0 +1,61 @@
+/* Name edits have their own focusable hit area, separate from row navigation. */
+.rename-button {
+  flex: none; display: inline-grid; place-items: center; background: transparent;
+  color: var(--dim); width: 34px; height: 34px; padding: 0; border: none; border-radius: 9px;
+}
+.rename-button:hover, .rename-button:focus-visible { background: var(--tint); color: var(--accent); }
+.project-entry, .ai-named-row, .project-heading-name { display: flex; min-width: 0; align-items: center; }
+.project-entry { border-top: 1px solid var(--line); }
+.project-entry:hover { background: #1e2530; }
+.project-entry .project-row { flex: 1; min-width: 0; border-top: 0; padding-right: 6px; }
+.project-entry .rename-button { margin-right: 10px; }
+#project-results .project-labels { padding-right: 50px; }
+.project-heading-name { gap: 6px; max-width: 100%; }
+.ai-named-row > :first-child { flex: 1; min-width: 0; }
+.ai-named-row .rename-button { width: 31px; color: #94a3bb; }
+.ai-named-row .rename-button:hover { color: var(--accent); }
+.ai-named-row .rename-button svg { width: 14px; height: 14px; }
+.ai-dh-row1 > .rename-button { margin-inline: -6px; }
+#rename-dialog {
+  background: var(--bg-2); color: var(--text); border: 1px solid var(--line-2); margin: auto;
+  width: min(calc(100% - 24px), 448px); max-height: 88dvh; overflow: auto;
+  box-shadow: 0 16px 64px #0007; border-radius: 18px; padding: 0;
+}
+#rename-dialog::backdrop { background: #070b12aa; }
+#rename-dialog form { padding: 24px; display: flex; flex-direction: column; gap: 10px; }
+#rename-title { margin: 0; display: flex; align-items: center; gap: 9px; font-size: 19px; }
+#rename-title .ui-icon { color: var(--accent); }
+#rename-dialog label { font-size: 14px; }
+.rename-path, #rename-note, #rename-error { font-size: 13px; line-height: 1.55; color: var(--dim); overflow-wrap: anywhere; }
+.rename-path { margin-bottom: 9px; max-height: 6em; overflow: auto; }
+#rename-input { width: 100%; border: 1px solid var(--line-2); background: var(--bg); color: var(--text); border-radius: 9px; padding: 11px; font-size: 16px; }
+#rename-input:focus { border-color: var(--accent); outline: 2px solid #86b0ff28; }
+.rename-sync { display: flex; gap: 9px; align-items: center; cursor: pointer; min-height: 36px; }
+#rename-sync { width: 16px; height: 16px; margin: 0; flex: none; accent-color: var(--accent); }
+#rename-error:empty { display: none; }
+#rename-error { color: #ffaaa2; }
+.rename-actions { display: flex; gap: 8px; margin-top: 10px; justify-content: flex-end; flex-wrap: wrap; }
+.rename-actions .ghost { font-size: 14px; min-height: 40px; padding: 8px 15px; }
+#rename-reset { margin-right: auto; padding-inline: 4px; color: var(--accent); border-color: transparent; }
+@media (max-width: 1000px) {
+  .project-entry .rename-button { margin-right: 4px; }
+  #project-results .project-labels { padding-right: 44px; }
+}
+@media (max-width: 780px) {
+  .project-entry { position: relative; }
+  .project-entry .project-row { padding-right: 14px; }
+  .project-entry:has(.rename-button) .project-identity { padding-right: 34px; }
+  .project-entry .rename-button { position: absolute; top: 6px; right: 34px; width: 40px; height: 40px; margin: 0; }
+  .ai-named-row .rename-button { width: 38px; height: 40px; }
+  .ai-named-row .rename-button svg { width: 16px; height: 16px; }
+  .ai-dh-row1 > .rename-button { margin: -6px -3px; }
+  #rename-dialog form { padding: 18px; }
+  .rename-actions .ghost { min-height: 44px; padding-inline: 12px; }
+  .project-heading-name { gap: 2px; }
+}
+@media (max-width: 370px) {
+  .project-entry .project-row { padding-right: 11px; }
+  .project-entry .rename-button { right: 26px; }
+  .rename-actions { gap: 4px; }
+  .rename-actions .ghost { padding-inline: 9px; }
+}

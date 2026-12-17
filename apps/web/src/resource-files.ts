@@ -1,0 +1,138 @@
+import type { OpMap } from '@aiomne/protocol';
+import type { AiExplorerHost } from './ai-explorer.js';
+import { resolveResourcePath, resourceType } from './md.js';
+
+const MiB = 1024 * 1024;
+// Both the file and the encrypted envelope use base64. Stay below a 1 MiB frame.
+const CHUNK = 384 * 1024;
+export const DOWNLOAD_LIMIT = 64 * MiB;
+export const PREVIEW_LIMIT = { image: 16 * MiB, html: 12 * MiB, text: 2 * MiB, pdf: 24 * MiB, file: 0 };
+export const INLINE_LIMIT = 4 * MiB;
+type Stat = OpMap['fs.stat']['data'];
+
+const types: Record<string, string> = {
+  jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', png: 'image/png', webp: 'image/webp', bmp: 'image/bmp',
+  avif: 'image/avif', ico: 'image/x-icon', gif: 'image/gif', svg: 'image/svg+xml', pdf: 'application/pdf',
+};
+function extension(path: string): string {
+  return path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+}
+
+// Only auto-fetch explicit raster images within this conversation's project.
+// Hidden paths, drive roots, and other locations always require a click.
+export function canInline(path: string, cwd?: string): boolean {
+  if (!cwd || resourceType(path) !== 'image' || !/^(png|jpe?g|webp|avif|gif|bmp|ico)$/.test(extension(path))) return false;
+  const root = resolveResourcePath('.', cwd);
+  if (!root) return false;
+  const win = /^[A-Za-z]:\\/.test(root);
+  const prefix = root.replace(/[\\/]+$/, '') + (win ? '\\' : '/');
+  if (prefix === '/' || /^[A-Za-z]:\\$/.test(prefix)) return false;
+  if (!(win ? path.toLowerCase().startsWith(prefix.toLowerCase()) : path.startsWith(prefix))) return false;
+  return !/(^|[\\/])\./.test(path.slice(prefix.length));
+}
+
+export function formatSize(size: number): string {
+  return size >= MiB ? `${(size / MiB).toFixed(1)} MB` : size >= 1024 ? `${Math.ceil(size / 1024)} KB` : `${size} B`;
+}
+
+export class ResourceError extends Error {}
+export function resourceMessage(e: unknown): string {
+  if (e instanceof ResourceError) return e.message;
+  if (/ENOENT|not found/i.test(String(e))) return '找不到文件，可能已移动或删除';
+  if (/EACCES|EPERM|denied|forbidden/i.test(String(e))) return '没有权限读取此文件';
+  if (/timeout|timed out/i.test(String(e))) return '读取超时，请检查设备连接';
+  return '无法读取文件，请检查设备连接和文件权限';
+}
+
+/** A reader is scoped to one session on one machine. Never fall back to a different peer. */
+export class ResourceFiles {
+  private readonly cache = new Map<string, { blob: Blob; mtime: number; checked: number }>();
+  private cachedBytes = 0;
+
+  constructor(private host: AiExplorerHost, private machine: string) {}
+
+  private check(signal: AbortSignal): void {
+    signal.throwIfAborted();
+    if (!this.machine || this.machine !== this.host.selectedAgentId() || this.host.agent()?.id !== this.machine) {
+      throw new ResourceError('当前会话的设备未连接');
+    }
+    if (!this.host.hasCap('fs.read')) throw new ResourceError('设备未开启文件读取权限');
+  }
+
+  private async call<K extends 'fs.stat' | 'fs.read'>(op: K, args: OpMap[K]['args'], signal: AbortSignal): Promise<OpMap[K]['data']> {
+    this.check(signal);
+    const data = this.host.callAgent
+      ? await this.host.callAgent<OpMap[K]['data']>(this.machine, op, args, 20000)
+      : await this.host.call<OpMap[K]['data']>(op, args, 20000);
+    this.check(signal);
+    if (data.path !== args.path) throw new ResourceError('设备返回的文件路径不一致');
+    return data;
+  }
+
+  async stat(path: string, signal: AbortSignal): Promise<Stat> {
+    const info = await this.call('fs.stat', { path }, signal);
+    if (!info.isFile || info.isDir) throw new ResourceError('此链接没有指向普通文件');
+    if (!Number.isSafeInteger(info.size) || info.size < 0) throw new ResourceError('无法确定文件大小');
+    return info;
+  }
+
+  /** Live events rebuild visible rows. Coalesce revalidation of identical
+   * thumbnails during a burst, but always stat a file when opened explicitly. */
+  async thumbnail(path: string, signal: AbortSignal): Promise<Blob | undefined> {
+    this.check(signal);
+    const cached = this.cache.get(path);
+    if (cached && Date.now() - cached.checked < 30000) return cached.blob;
+    const info = await this.stat(path, signal);
+    if (info.size > INLINE_LIMIT) return;
+    return this.read(info, INLINE_LIMIT, signal);
+  }
+
+  async read(info: Stat, limit: number, signal: AbortSignal, progress?: (bytes: number) => void): Promise<Blob> {
+    this.check(signal);
+    const { path, size, mtimeMs } = info;
+    if (size > Math.min(limit, DOWNLOAD_LIMIT)) throw new ResourceError('文件过大');
+    const cached = this.cache.get(path);
+    if (cached && cached.blob.size === size && cached.mtime === mtimeMs) {
+      cached.checked = Date.now();
+      this.cache.delete(path);
+      this.cache.set(path, cached);
+      return cached.blob;
+    }
+    const parts: BlobPart[] = [];
+    let offset = 0;
+    while (offset < size) {
+      const len = Math.min(CHUNK, size - offset);
+      const chunk = await this.call('fs.read', { path, offset, len }, signal);
+      if (chunk.size !== size || !chunk.data || chunk.data.length > 4 * Math.ceil(len / 3)) {
+        throw new ResourceError('文件大小已变化或内容不完整，请重试');
+      }
+      const binary = atob(chunk.data);
+      if (!binary.length || binary.length > len || chunk.eof !== (offset + binary.length === size)) {
+        throw new ResourceError('文件内容不完整，请重试');
+      }
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      parts.push(bytes);
+      offset += binary.length;
+      progress?.(offset);
+    }
+    if (size > CHUNK && (await this.stat(path, signal)).mtimeMs !== mtimeMs) {
+      throw new ResourceError('读取期间文件已更新，请重试');
+    }
+    const ext = extension(path);
+    const type = Object.hasOwn(types, ext) ? types[ext]! : 'application/octet-stream';
+    const blob = new Blob(parts, { type });
+    if (type.startsWith('image/') && size <= INLINE_LIMIT && Number.isFinite(mtimeMs)) {
+      this.drop(path);
+      this.cache.set(path, { blob, mtime: mtimeMs, checked: Date.now() });
+      this.cachedBytes += size;
+      while (this.cache.size > 12 || this.cachedBytes > 16 * MiB) this.drop(this.cache.keys().next().value!);
+    }
+    return blob;
+  }
+
+  private drop(path: string): void {
+    this.cachedBytes -= this.cache.get(path)?.blob.size ?? 0;
+    this.cache.delete(path);
+  }
+}
