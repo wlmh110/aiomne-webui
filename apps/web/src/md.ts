@@ -19,11 +19,16 @@ function escapeHtml(text: string): string {
   return text.replace(/[\u0000\u0001]/g, '').replace(/[&<>"']/g, (ch) => ESCAPES[ch] ?? ch);
 }
 
-export type ResourceType = 'image' | 'html' | 'pdf' | 'text' | 'file';
+export type DocumentType = 'pdf' | 'docx' | 'xlsx' | 'pptx';
+export type ResourceType = 'image' | 'html' | DocumentType | 'markdown' | 'text' | 'file';
+
+export function isDocument(type: string): type is DocumentType {
+  return type === 'pdf' || type === 'docx' || type === 'xlsx' || type === 'pptx';
+}
 
 const IMAGE_EXTENSIONS = new Set('png jpg jpeg jfif gif webp avif bmp ico svg'.split(' '));
 const TEXT_EXTENSIONS = new Set((
-  'txt md mdx markdown rst log csv tsv json jsonc jsonl xml yml yaml toml ini cfg conf env sql graphql ' +
+  'txt rst log csv tsv json jsonc jsonl xml yml yaml toml ini cfg conf env sql graphql ' +
   'js jsx mjs cjs ts tsx mts cts css scss sass less vue svelte py rb go rs java kt swift cs c cc cpp h hpp ' +
   'php sh bash zsh ps1 cmd bat lua r dart diff patch tex'
 ).split(' '));
@@ -37,7 +42,8 @@ export function resourceType(path: string): ResourceType {
   const ext = extension(path);
   if (IMAGE_EXTENSIONS.has(ext)) return 'image';
   if (ext === 'html' || ext === 'htm') return 'html';
-  if (ext === 'pdf') return 'pdf';
+  if (isDocument(ext)) return ext;
+  if (/^(?:md|markdown|mdx|mdown|mkd|mkdn)$/.test(ext)) return 'markdown';
   if (TEXT_EXTENSIONS.has(ext) || /(?:^|[\\/])(?:readme|license|makefile|dockerfile|\.gitignore)$/i.test(path)) return 'text';
   return 'file';
 }
@@ -410,7 +416,8 @@ function renderCode(source: string, language: string, complete: boolean): string
   return `${preview}<pre class="md-code"${lang ? ` data-lang="${escapeHtml(lang)}"` : ''}><code>${escapeHtml(source)}</code></pre>`;
 }
 
-function renderMarkdownUncached(source: string, maxChars: number): string {
+/** Short-lived guest views must not retain a transcript in the shared cache. */
+export function renderMarkdownUncached(source: string, maxChars: number): string {
   const clipped = source.length > maxChars;
   const text = (clipped ? `${source.slice(0, maxChars)}\n\n…` : source).replace(/\r\n?/g, '\n');
   if (HTML_DOCUMENT.test(text)) return renderCode(text, 'html', !clipped);
@@ -467,7 +474,7 @@ function renderMarkdownUncached(source: string, maxChars: number): string {
     }
 
     // Table: header row with pipes + a separator row with the same cell count.
-    if ((line.includes('|') && TABLE_SEP.test(lines[i + 1] ?? '')) ) {
+    if (line.includes('|') && TABLE_SEP.test(lines[i + 1] ?? '')) {
       const header = splitRow(line);
       const width = header.length;
       i += 2;
@@ -480,8 +487,9 @@ function renderMarkdownUncached(source: string, maxChars: number): string {
       const head = header.map((cell) => `<th>${renderInline(cell)}</th>`).join('');
       const body = rows
         .map((cells) => {
-          const padded = Array.from({ length: width }, (_v, idx) => cells[idx] ?? '');
-          return `<tr>${padded.map((cell) => `<td>${renderInline(cell)}</td>`).join('')}</tr>`;
+          // A wide header followed by many short rows must not amplify a
+          // document into millions of empty DOM cells.
+          return `<tr>${cells.slice(0, width).map((cell) => `<td>${renderInline(cell)}</td>`).join('')}</tr>`;
         })
         .join('');
       out.push(`<div class="md-table"><table><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`);

@@ -5,7 +5,10 @@
 // (`caps`: name -> version) and on the agent mode (plan = read-only): a UI must
 // never assume an op exists. Charts are hand-drawn on a <canvas>; the terminal
 // pane is a real xterm.js emulator fed by the agent's ConPTY/PTY.
+import { acceptLink, createLinkManager, isLinkRoute, type ShareTarget } from './link-client.js';
 import { icon } from './icons.js';
+import { isDocument, resourceType } from './md.js';
+import { mountMarkdownFile, ResourceViewer } from './resource-viewer.js';
 import './workspace.css';
 import './machines.css';
 import './resource-viewer.css';
@@ -113,6 +116,7 @@ interface FilesState {
   loading: boolean;
   editorPath: string | null;
   editorText: string;
+  showSource: boolean;
   editorSize: number;
   dirty: boolean;
   binary: boolean;
@@ -164,6 +168,7 @@ function freshFiles(): FilesState {
     loading: false,
     editorPath: null,
     editorText: '',
+    showSource: false,
     editorSize: 0,
     dirty: false,
     binary: false,
@@ -176,6 +181,8 @@ let procs = freshProcs();
 let svc = freshServices();
 let term = freshTerminal();
 let files = freshFiles();
+let disposeFilePreview: (() => void) | undefined;
+let fileDocumentViewer: ResourceViewer | undefined;
 
 const state = {
   client: null as FleetClient | null,
@@ -231,7 +238,22 @@ const rename: RenameAction = (kind, row) => {
  * The shell provides capability-gated ops, the `ai.session` topic and notifications.
  * A single instance preserves state across pane re-renders.
  */
+async function showLinks(target?: ShareTarget) {
+  const { client, cfg } = state;
+  if (!client || !state.connected || !cfg) return;
+  try {
+    const { openLinkManager } = await import('./link-manager.js');
+    if (client === state.client && state.connected) openLinkManager(createLinkManager(client, cfg), target);
+  } catch { toast('链接管理加载失败，请刷新后重试。'); }
+}
+
 const aiExplorerHost: AiExplorerHost = {
+  shareSession(summary, writable) {
+    const machine = currentAgent();
+    if (!machine) return;
+    void showLinks({ agentId: machine.id, provider: summary.provider, sessionId: summary.id,
+      title: summary.title || '未命名会话', canWrite: writable && canWrite(machine) });
+  },
   rename,
   speechTarget() {
     const connection = state.client;
@@ -860,6 +882,7 @@ function handlePeers(peers: AgentInfo[]): void {
 
 function onSocketClose(reason: string): void {
   if (state.intentionalClose) return;
+  document.querySelector<HTMLDialogElement>('#link-manager')?.close();
   // Stop capture before invalidating the encrypted route. Only a transient
   // socket drop keeps a clip in memory through the shell's next render.
   disposePane('disconnect');
@@ -894,6 +917,8 @@ async function attemptReconnect(): Promise<void> {
 }
 
 function logout(): void {
+  document.querySelector<HTMLDialogElement>('#link-manager')?.close();
+  try { localStorage.removeItem(LS); localStorage.removeItem(LS + '.paired'); } catch { /* private mode */ }
   state.intentionalClose = true;
   if (state.reconnectTimer !== undefined) {
     window.clearTimeout(state.reconnectTimer);
@@ -1051,6 +1076,10 @@ function selectAgent(id: string): void {
 /* --------------------------------------------------------------- dispatch */
 
 function disposePane(reason?: 'disconnect'): void {
+  fileDocumentViewer?.dispose();
+  fileDocumentViewer = undefined;
+  disposeFilePreview?.();
+  disposeFilePreview = undefined;
   closeRename();
   activeBoard()?.unmount();
   try {
@@ -1211,6 +1240,7 @@ function renderLogin(): void {
     state.loginErrorCode = '';
     state.connecting = true;
     renderLogin();
+    try { localStorage.removeItem(LS + '.paired'); } catch { /* private mode */ }
     void connectWith(creds).catch((err: unknown) => {
       state.connecting = false;
       state.reconnecting = false;
@@ -1251,6 +1281,7 @@ function renderApp(projectSession?: { provider: string; id: string }): void {
         <span class="muted" id="busy-slot">${state.busy > 0 ? '处理中…' : ''}</span>
         ${aiSection ? '<span id="ai-overview"></span>' : ''}
         <span id="conn-status" class="conn"></span>
+        <button id="link-manager-open" class="ghost" title="设备配对与分享管理" aria-label="设备配对与分享管理">${icon('link',17)}<span>配对与分享</span></button>
         <button id="logout" class="ghost mini-icon" title="退出登录" aria-label="退出登录">${icon('logout',17)}</button>
       </header>
       <div id="codex-inbox" role="status" aria-live="polite" hidden></div>
@@ -1363,6 +1394,8 @@ function tabsHtml(tabs: Tab[]): string {
 }
 
 function wireShell(): void {
+  const links = document.getElementById('link-manager-open');
+  if (links) links.onclick = () => void showLinks();
   const logoutBtn = document.getElementById('logout');
   if (logoutBtn) logoutBtn.onclick = () => logout();
   document.querySelectorAll<HTMLElement>('#app-nav [data-section]').forEach((el) => {
@@ -2512,6 +2545,7 @@ function renderFiles(a: AgentInfo): string {
     return `<section class="pane"><div class="notice">客户端未启用文件读取功能，暂时无法浏览文件。</div></section>`;
   }
   const editorDisabled = !files.editorPath;
+  const markdown = files.editorPath && !files.binary && resourceType(files.editorPath) === 'markdown';
   return `<section class="pane files-pane">
     <div class="files-toolbar">
       <form id="path-form" class="row grow">
@@ -2538,6 +2572,7 @@ function renderFiles(a: AgentInfo): string {
           ${files.editorPath && (files.readOnly || !canSave) ? '<span class="pill warn">只读</span>' : ''}
           <span class="spacer"></span>
           <span class="muted tiny" id="fs-size">${files.editorPath ? fmtBytes(files.editorSize) : ''}</span>
+          ${markdown ? '<button type="button" id="fs-md-toggle" class="ghost">原文</button>' : ''}
           <button id="fs-save" class="ghost" ${canSave && files.editorPath && !files.binary && !files.readOnly ? '' : 'disabled'}>保存</button>
           <button id="fs-close" class="ghost" ${editorDisabled ? 'disabled' : ''}>关闭</button>
         </div>
@@ -2583,6 +2618,8 @@ function fileRowsHtml(canManage: boolean): string {
 }
 
 function wireFiles(a: AgentInfo): void {
+  disposeFilePreview?.();
+  disposeFilePreview = undefined;
   const canSave = hasCap(a, 'fs.write') && canWrite(a);
   const canManage = hasCap(a, 'fs.manage') && canWrite(a);
 
@@ -2590,6 +2627,13 @@ function wireFiles(a: AgentInfo): void {
   if (editor) {
     editor.value = files.editorText;
     editor.readOnly = !canSave || !files.editorPath || files.readOnly || files.binary;
+    const toggle = document.querySelector<HTMLButtonElement>('#fs-md-toggle');
+    if (toggle && files.editorPath) {
+      disposeFilePreview = mountMarkdownFile(aiExplorerHost, files.editorPath, editor, toggle, {
+        showSource: files.showSource,
+        onMode: source => { files.showSource = source; },
+      });
+    }
     editor.oninput = () => {
       files.editorText = editor.value;
       if (!files.dirty) {
@@ -2677,6 +2721,12 @@ async function loadDir(a: AgentInfo, path: string, force: boolean): Promise<void
 
 async function openFile(a: AgentInfo, path: string): Promise<void> {
   if (files.loading) return;
+  if (isDocument(resourceType(path))) {
+    fileDocumentViewer?.dispose();
+    fileDocumentViewer = new ResourceViewer(aiExplorerHost, 'files:' + a.id);
+    fileDocumentViewer.openPath(path);
+    return;
+  }
   files.loading = true;
   try {
     const res = await callOp<{ path: string; data: string; size: number; eof: boolean }>(
@@ -2687,6 +2737,7 @@ async function openFile(a: AgentInfo, path: string): Promise<void> {
     const bytes = b64ToBytes(String(res?.data || ''));
     const binary = looksBinary(bytes);
     files.editorPath = String(res?.path || path);
+    files.showSource = false;
     files.editorSize = Number(res?.size) || bytes.length;
     files.binary = binary;
     // A partial preview must never overwrite the complete file.
@@ -2766,6 +2817,7 @@ async function renamePath(a: AgentInfo, from: string): Promise<void> {
     await callOp<{ from: string; to: string }>('fs.mv', { from, to }, 20_000);
     toast(`已移动 ${from} → ${to}`);
     if (files.editorPath === from) {
+      if (resourceType(from) !== resourceType(to)) files.showSource = false;
       files.editorPath = to;
       files.msg = `已移动到 ${to}`;
     }
@@ -2795,6 +2847,7 @@ async function removePath(a: AgentInfo, path: string, isDir: boolean): Promise<v
 /* ---------------------------------------------------------------- keyboard */
 
 function onKeyDown(e: KeyboardEvent): void {
+  if (isLinkRoute() || document.querySelector('#link-manager[open]')) return;
   // The terminal owns the keyboard while focused: Ctrl+K etc. belong to the
   // shell (xterm turns them into control bytes), not to app shortcuts.
   const target = e.target as HTMLElement | null;
@@ -2834,6 +2887,7 @@ document.addEventListener('keydown', onKeyDown);
 // replaceState updates our own links silently. A hash link followed in an
 // existing tab must also work, including during login with a partially typed form.
 window.addEventListener('hashchange', () => {
+  if (linkPage || isLinkRoute()) { location.reload(); return; }
   if (!state.connected) {
     updateLoginDestination();
     return;
@@ -2873,4 +2927,52 @@ window.addEventListener('beforeunload', () => {
   }
 });
 
-render();
+let linkPage = isLinkRoute();
+
+function linkNotice(message: string, exit = false) {
+  app.innerHTML = `<div class="link-notice"><div>${BRAND_MARK}<h1>AIOmne</h1>
+    <p role="status">${esc(message)}</p>${exit ? '<button class="ghost">返回首页</button>' : ''}</div></div>`;
+  const button = app.querySelector('button');
+  if (button) button.onclick = () => location.replace(location.pathname);
+}
+
+async function boot() {
+  if (linkPage) {
+    linkNotice('正在验证加密链接…');
+    try {
+      const result = await acceptLink();
+      if ('guest' in result) {
+        const { mountShareView } = await import('./share-view.js');
+        mountShareView(app, result.guest);
+        // Safari may restore a frozen tab without reloading or revalidating the ticket.
+        window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+        return;
+      }
+      linkPage = false;
+      history.replaceState(null, '', location.pathname);
+      await connectWith(result.creds);
+      try {
+        if (localStorage.getItem(LS) !== JSON.stringify(result.creds)) throw new Error();
+        localStorage.setItem(LS + '.paired', '1');
+        toast('设备已配对');
+      } catch { toast('浏览器无法保存凭证，关闭页面后需重新配对。'); }
+    } catch (e) {
+      state.connecting = false;
+      linkNotice(linkPage && e instanceof Error ? e.message : '连接未完成，请生成新的配对链接。', true);
+    }
+    return;
+  }
+  const creds = savedCreds();
+  let paired = false;
+  try { paired = localStorage.getItem(LS + '.paired') === '1'; } catch { /* private mode */ }
+  if (paired && creds.token) {
+    linkNotice('正在连接已配对的设备…');
+    try { await connectWith(creds); return; }
+    catch {
+      state.connecting = false;
+      state.loginError = '自动连接失败，请检查网络或重新配对。';
+    }
+  }
+  render();
+}
+void boot();

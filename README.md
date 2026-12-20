@@ -8,9 +8,11 @@
 
 这个仓库只构建浏览器端。WebUI 通过 WebSocket 连接 Hub，展示项目、会话、用量和设备状态。Hub、本机 Agent、桌面端和安装脚本在 [aiomne-hub](https://github.com/wlmh110/aiomne-hub)。
 
+在会话中可以缩放 PDF，预览 Word 文档、电子表格和幻灯片内容。为自己的新浏览器登录时可使用一次性配对链接。与他人协作时，可以单独分享一个会话并设置期限和读写权限。详见[配对与分享说明](docs/SHARING.md)。
+
 ## 开发
 
-使用 Node.js 22 或更高版本，在仓库根目录运行以下命令。
+使用 Node.js 22.13 或更高版本，在仓库根目录运行以下命令。
 
 ```sh
 npm ci
@@ -44,7 +46,7 @@ For AI-assisted deployment, start with [AIreadme.md](./AIreadme.md).
 
 This repository builds the standalone browser UI. The [server repository](https://github.com/wlmh110/aiomne-hub) provides the Hub, per-machine agent and desktop applications. Each repository includes its own copy of the protocol and SDK so it can build independently.
 
-Use Node.js 22 or later. Run `npm ci` and `npm run dev:web` to develop locally on port 5181. Enter the Hub connection details in the browser. Run `npm run build` and serve `apps/web/dist/` from a static host or mount it in the Hub. Keep connection credentials out of the static bundle.
+Use Node.js 22.13 or later. Run `npm ci` and `npm run dev:web` to develop locally on port 5181. Enter the Hub connection details in the browser. Run `npm run build` and serve `apps/web/dist/` from a static host or mount it in the Hub. Keep connection credentials out of the static bundle.
 
 ## License
 

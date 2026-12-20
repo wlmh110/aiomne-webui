@@ -4,8 +4,8 @@ import { approvalMode } from './codex-approval-settings.js';
 import { fmtAgo, fmtClock, providerBadge } from './ai-explorer.js';
 import { icon } from './icons.js';
 import { applyName, renameButton, renameFromList, type NameChange, type RenameAction } from './rename.js';
-import { ModelUsageStore, usageHtml, usageKey, usageReport, type UsageRequest, type UsageSelection } from './model-usage.js';
-import { buildProjects, filterProjects, filterProjectSessions, isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
+import { ModelUsageStore, currentLimits, quotaHtml, quotaSources, usageHtml, usageKey, usageReport, type UsageRequest, type UsageSelection } from './model-usage.js';
+import { buildProjects, filterProjects, filterProjectSessions, isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionActivityAt, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
 import type { ProjectFilter, ProjectGroup, ProjectSession } from './project-index.js';
 
 interface Machine { id: string; name: string }
@@ -88,7 +88,7 @@ function sessionRow(session: ProjectSession): string {
     </span>
     <span class="project-providers">${providerBadge(session.provider)}${badges(session)}</span>
     <span class="project-status pc-${status}"><i></i>${label}</span>
-    <span class="project-turns">${fmtNum(session.turns)} 轮</span>${updated(session.lastTurnEndedAt || session.updatedAt)}
+    <span class="project-turns">${fmtNum(session.turns)} 轮</span>${updated(sessionActivityAt(session))}
     <span class="project-enter">进入会话 ${icon('chevron', 15)}</span>
   </button>${renameButton('session', session)}</div>`;
 }
@@ -197,12 +197,13 @@ export class ProjectBoard {
       </div>
       <div id="project-summary"></div>
       <div id="project-metrics" aria-label="按会话状态筛选"></div>
-      <section class="mu-panel" aria-label="模型用量">
+      <section class="mu-panel" aria-label="剩余额度和模型用量">
+        <div class="mu-body" id="project-quota"></div>
         <div class="mu-head">
           <button type="button" id="project-usage-toggle" aria-controls="project-usage" aria-expanded="false">
-            ${icon('chart', 18)}<strong>模型用量</strong><small>按客户端查看消耗和额度</small>${icon('chevron',16)}
+            ${icon('chart', 18)}<strong>模型用量</strong><small>按客户端查看 Token 明细</small>${icon('chevron',16)}
           </button>
-          <button type="button" class="ghost" id="project-usage-refresh" aria-label="刷新模型用量" title="刷新模型用量" hidden>${icon('refresh', 16)}</button>
+          <button type="button" class="ghost" id="project-usage-refresh" aria-label="刷新额度和用量" title="刷新额度和用量">${icon('refresh', 16)}</button>
         </div>
         <div id="project-usage" class="mu-body" hidden></div>
       </section>
@@ -456,12 +457,32 @@ export class ProjectBoard {
     root.querySelector('#project-usage-toggle')?.setAttribute('aria-expanded', String(usageOpen));
     root.querySelector<HTMLElement>('#project-usage')!.hidden = !usageOpen;
     const refreshUsage = root.querySelector<HTMLButtonElement>('#project-usage-refresh')!;
-    refreshUsage.hidden = !usageOpen;
+    // Shared limits follow the machine even when the user filters to an old
+    // project. Only the explicitly opened Token report scans the full scope.
+    const accounts = this.key ? this.index.filter(s => s.machineId === project?.machineId) : this.index;
+    const recent = quotaSources(accounts);
+    const scope = !usageOpen ? [] : this.key ? rows : matches.flatMap(g => filterProjectSessions(g, filter));
+    const requested = usageOpen ? [...new Set([...recent, ...scope])] : recent;
+    this.usage.load(requested, this.host.usage, () => this.paint(), !usageOpen);
+    const read = (s: ProjectSession) => this.usage.read(s);
+    const limits = currentLimits(accounts, read);
+    const missing = new Map<string, string>();
+    for (const s of recent) {
+      if (limits.some(l => l.machineId === s.machineId && l.provider === s.provider)) continue;
+      const result = read(s);
+      const reason = !result ? '正在读取额度…' : result === 'failed' ? '额度读取失败' :
+        result === 'unsupported' ? '需更新本机客户端' : '暂无有效额度快照';
+      const key = s.machineId!;
+      if (!missing.has(key) || !result) missing.set(key, `Codex${s.machine ? ' · ' + esc(s.machine) : ''} · ${reason}`);
+    }
+    const unavailable = [...new Set(accounts.filter(s => !s.hidden && s.provider !== 'codex' &&
+      !limits.some(l => l.provider === s.provider)).map(s => esc(clientName(s.provider))))];
+    const notes = [...missing.values()];
+    if (unavailable.length) notes.push(unavailable.join('、') + ' 未提供额度数据');
+    set('quota', quotaHtml(limits) + (notes.length ? `<div class="mu-quota-note">${notes.join('　')}</div>` : ''));
+    refreshUsage.disabled = requested.some(s => !read(s));
     if (usageOpen) {
-      const scope = this.key ? rows : matches.flatMap(g => filterProjectSessions(g, filter));
-      this.usage.load(scope, this.host.usage, () => this.paint());
-      const report = usageReport(scope, s => this.usage.read(s));
-      refreshUsage.disabled = report.pending > 0;
+      const report = usageReport(scope, read, Date.now(), []);
       set('usage', !this.synced && this.loading ? '<div class="mu-note">等待读取会话列表…</div>'
         : usageHtml(report, { selected: model, expanded: this.view.expanded }));
       if (model) {

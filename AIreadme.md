@@ -18,7 +18,7 @@
 
 ## 2. 构建和本地预览
 
-安装 Node.js 22 或更高版本及 npm。首次部署先执行 `git clone https://github.com/wlmh110/aiomne-webui.git` 并进入仓库。PowerShell 若限制 `npm.ps1`，使用 `npm.cmd`。
+安装 Node.js 22.13 或更高版本及 npm。首次部署先执行 `git clone https://github.com/wlmh110/aiomne-webui.git` 并进入仓库。PowerShell 若限制 `npm.ps1`，使用 `npm.cmd`。
 
 ```sh
 node --version
@@ -36,6 +36,10 @@ npm run preview -w @aiomne/web -- --host 127.0.0.1 --strictPort
 ```
 
 ## 3. 发布，按现有架构选择一种
+
+保留完整的 `pdfjs-*/`、`licenses/`、`THIRD_PARTY_NOTICES.txt` 和 `assets/`。PDF 预览需要加载对应版本的字体、解码器和 Worker。检查静态服务对 `.mjs` 和 `.wasm` 分别返回 JavaScript 和 WebAssembly 类型。
+
+使用[一次性配对与会话分享](docs/SHARING.md)前先升级 Hub，确保持久化数据目录可写。分享会话还要求目标电脑运行支持分享的新版客户端并启用端到端加密。
 
 ### A. 独立静态站
 

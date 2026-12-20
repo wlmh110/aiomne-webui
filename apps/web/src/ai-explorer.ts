@@ -54,8 +54,8 @@ import { voiceField, VoiceInput } from './voice-input.js';
 import { clientName, esc, fmtCompact, fmtNum } from './ai-format.js';
 import { approvalRow, canDecide } from './approval.js';
 import { approvalMode, approvalSettings, sameSettings, showApprovalEditor } from './codex-approval-settings.js';
-import { usageHtml, usageReport } from './model-usage.js';
-import { isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
+import { currentLimits, quotaSources, usageHtml, usageReport } from './model-usage.js';
+import { compareSessionActivity, isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionActivityAt, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
 import { creationArgs, previewProjectPath, supportsProjectCreation, type CreationLocation } from './project-creation.js';
 import { applyName, renameButton, renameFromList, type NameChange, type RenameAction } from './rename.js';
 import { canMove, queueActions, queuePositions, queueTextError, showQueueEditor,
@@ -95,6 +95,7 @@ export interface AiExplorerOverview {
 
 /** The subset of the shell the explorer needs (keeps this module self-contained). */
 export interface AiExplorerHost {
+  shareSession?(summary: AiSessionSummary, writable: boolean): void;
   speechTarget?(): { machine: string; transcribe(pcmBase64: string): Promise<string> } | undefined;
   /** Currently selected host, or null when disconnected. */
   agent(): { id: string; os?: string; mode?: AgentMode; caps?: unknown } | null;
@@ -444,13 +445,19 @@ function sessionRunState(summary: AiSessionSummary): RunState {
   return summary.waitingForWriter || summary.queued > 0 ? 'queued' : 'idle';
 }
 
-function codexInterruptNote({ writerStatus, interrupted }: Partial<AiInterruptData>): string {
-  switch (writerStatus) {
-    case 'released': return interrupted ? '已中断，网页端已释放会话' : '网页端已释放空闲会话';
-    case 'pending': return interrupted ? '已请求中断，等待释放会话' : '正在等待释放会话';
-    case 'notOwned': return '网页端未占用此会话，请在 Codex 桌面端查看';
-    default: return interrupted ? '已请求中断' : '网页端没有可中断的任务';
-  }
+function interruptNote({ outcome, writerStatus, interrupted, queuedDropped, subagentsStopped }: Partial<AiInterruptData>): string {
+  // Older Agents acknowledge the RPC before the turn finishes. Writer release
+  // only tells us who holds the session, not how the turn ended.
+  let note = outcome === 'interrupted' ? '当前任务已中断'
+    : outcome === 'completed' ? '任务已先行完成'
+    : outcome === 'failed' ? '任务已失败'
+    : interrupted && outcome !== 'notActive' ? '已请求中断，等待确认' : '';
+  if (writerStatus === 'released') note = note ? note + '，网页端已释放会话' : '网页端已释放空闲会话';
+  if (writerStatus === 'pending') note = note ? note + '，等待释放会话' : '正在等待释放会话';
+  if (!note && writerStatus === 'notOwned') note = '网页端未占用此会话，请在 Codex 桌面端查看';
+  note ||= '网页端没有可中断的任务';
+  if (subagentsStopped && subagentsStopped > 0) note += ` · 已中断 ${subagentsStopped} 个子任务`;
+  return queuedDropped ? `${note} · 已取消 ${queuedDropped} 条排队消息` : note;
 }
 
 // Lifecycle signals arrive independently of titles, queue revisions, settings
@@ -461,6 +468,36 @@ function copyTurnStatus(to: AiSessionSummary, from: AiSessionSummary): void {
   to.lastTurnEndedAt = from.lastTurnEndedAt;
   to.activeTurnId = from.activeTurnId;
   to.steerTarget = from.steerTarget;
+}
+
+// Merely opening, renaming, or re-indexing a conversation is never a result.
+function resultAt(s: AiSessionSummary): number {
+  const outcome = projectStatus(s);
+  return outcome === 'done' || outcome === 'stopped' ? s.lastTurnEndedAt || 0 : 0;
+}
+
+function compareListRows(a: UiSession, b: UiSession): number {
+  // Preserve the provider order on legacy ties (e.g. a batch of imported sessions).
+  return Number(!!b.pendingApprovals) - Number(!!a.pendingApprovals) ||
+    Number(!!b.pinned) - Number(!!a.pinned) ||
+    sessionActivityAt(b) - sessionActivityAt(a) ||
+    Number(!!b.lastTurnEndedAt) - Number(!!a.lastTurnEndedAt) ||
+    (a.lastTurnEndedAt ? compareSessionActivity(a, b) : 0);
+}
+
+// A native receipt can refer to a much older turn. Limit only the initial
+// import, never expire results the browser has already observed.
+const RECEIPT_IMPORT_MS = 7 * 24 * 60 * 60 * 1000;
+
+function importUnread(s: AiSessionSummary, now: number): boolean {
+  return s.desktopUnread === true && resultAt(s) >= now - RECEIPT_IMPORT_MS;
+}
+
+function initialSeen(s: AiSessionSummary, now: number): number {
+  // An open turn hasn't delivered its answer yet. Older agents may have no
+  // completion timestamps at all. Don't notify when history is backfilled.
+  if (projectStatus(s) === 'active') return 0;
+  return resultAt(s) || now;
 }
 
 /** A background job node derived from `job.*` events (dsh job registry, codex exec). */
@@ -856,14 +893,8 @@ export class AiExplorer {
    */
   private catchUpDeadline = 0;
   private catchUpEmpty = 0;
-  /**
-   * `${provider}\u0000${id}` → `updatedAt` (unix ms) the user last had that session
-   * open. Persisted so "finished while I was away" survives a browser reload.
-   */
+  /** Per-machine and session read watermark, in milliseconds. */
   private lastSeen: Record<string, number> | null = null;
-  /** Pending (throttled) localStorage write of the seen map. */
-  private seenDirty = false;
-  private seenFlushedAt = 0;
   /**
    * Phone layout: one column that shows either the session list or the open
    * session (`#ai-pane[data-mobile-view]`). Desktop ignores it.
@@ -956,7 +987,6 @@ export class AiExplorer {
     this.detachWatch();
     this.stopApprovalPoll();
     this.clearTimers();
-    this.flushSeen();
   }
 
   /* --------------------------------------------------- unread / "seen" map */
@@ -982,7 +1012,7 @@ export class AiExplorer {
     return `${(s as UiSession).machineId ?? this.host.selectedAgentId?.() ?? ''}\u0000${s.provider}\u0000${s.id}`;
   }
 
-  /** Lazily-loaded `key → updatedAt` map of sessions the user has already read. */
+  /** Keep existing browser read positions across upgrades. */
   private seenMap(): Record<string, number> {
     if (this.lastSeen) return this.lastSeen;
     let parsed: Record<string, number> = {};
@@ -1010,51 +1040,45 @@ export class AiExplorer {
   }
 
   private isReadingDetail(): boolean {
-    return !document.hidden && !this.st.newOpen && !!this.st.detail && !this.st.detailError &&
+    return !document.hidden && !this.watchSuspended && !this.st.detailLoading &&
+      !this.st.newOpen && !!this.st.detail && !this.st.detailError && !this.st.hasMore &&
       (this.mobileDetail || !window.matchMedia?.('(max-width: 900px)').matches);
   }
 
-  // Codex's sidebar recency is often the start of the turn. The result
-  // arrives later, possibly after the user switched away from this chat.
   private isUnread(s: AiSessionSummary): boolean {
-    if (this.keyOf(s) === this.selectedKey() && this.isReadingDetail()) return false;
-    if (s.desktopUnread === false) return false;
+    const result = resultAt(s);
+    if (!result || s.desktopUnread === false) return false;
+    if (this.keyOf(s) === this.selectedKey() && this.isReadingDetail() &&
+        result <= resultAt(this.st.detail!.summary)) return false;
     const seen = this.seenMap()[this.keyOf(s)];
-    if (typeof seen !== 'number') return s.desktopUnread === true;
-    return Math.max(s.updatedAt ?? 0, s.lastTurnEndedAt ?? 0) > seen;
+    if (typeof seen !== 'number') return importUnread(s, Date.now());
+    return result > seen;
   }
 
   /** Web reads are local to this browser and never modify the desktop database. */
-  private markSeen(s: { provider: string; id: string; updatedAt?: number; lastTurnEndedAt?: number } | null | undefined): void {
+  private markSeen(s: AiSessionSummary | null | undefined): void {
     if (!s) return;
     const map = this.seenMap();
     const key = this.keyOf(s);
-    const at = Math.max(map[key] ?? 0, s.updatedAt ?? 0, s.lastTurnEndedAt ?? 0);
+    const at = Math.max(map[key] ?? initialSeen(s, Date.now()), resultAt(s));
     if (map[key] === at) return;
     map[key] = at;
-    this.seenDirty = true;
-    // Live events can call this many times a second: throttle the localStorage write.
-    if (Date.now() - this.seenFlushedAt > 4000) this.flushSeen();
-  }
-
-  private flushSeen(): void {
-    if (!this.seenDirty) return;
-    this.seenDirty = false;
-    this.seenFlushedAt = Date.now();
     this.persistSeen();
   }
 
-  /**
-   * Seed a baseline only for sessions without native read receipts. A new
-   * browser can then show the same unread results as the Codex sidebar.
-   */
+  /** Remember desktop reads even if the receipt is missing in the next poll. */
   private seedSeen(list: AiSessionSummary[]): void {
     const map = this.seenMap();
+    const now = Date.now();
     let changed = false;
     for (const s of list) {
       const key = this.keyOf(s);
-      if (!(key in map) && s.desktopUnread === undefined) {
-        map[key] = Math.max(s.updatedAt ?? 0, s.lastTurnEndedAt ?? 0);
+      const result = resultAt(s);
+      if (!(key in map)) {
+        map[key] = importUnread(s, now) ? 0 : initialSeen(s, now);
+        changed = true;
+      } else if (s.desktopUnread === false && result > map[key]!) {
+        map[key] = result;
         changed = true;
       }
     }
@@ -1169,13 +1193,16 @@ export class AiExplorer {
       const previous = at >= 0 ? this.st.sessions[at] : undefined;
       const changed = Boolean(
         previous && (previous.status !== summary.status || previous.updatedAt !== summary.updatedAt || previous.title !== summary.title ||
-          previous.desktopUnread !== summary.desktopUnread ||
+          previous.desktopUnread !== summary.desktopUnread || previous.lastTurnEndedAt !== summary.lastTurnEndedAt ||
           previous.projectName !== summary.projectName ||
           previous.queued !== summary.queued || previous.waitingForWriter !== summary.waitingForWriter ||
           previous.pendingId !== summary.pendingId || previous.nativeQueued !== summary.nativeQueued),
       );
       if (at >= 0) this.st.sessions[at] = { ...summary, machineId: previous?.machineId, machine: previous?.machine };
       if (this.st.detail) this.st.detail.summary = summary;
+      if (summary.desktopUnread === false || (!replaced && this.isReadingDetail() && detail.total <= this.st.nextOffset)) {
+        this.markSeen(summary);
+      }
       // Keep the run state in sync with the provider when this page is not the
       // one driving the turn: otherwise a run opened while active would keep the
       // header on `active` forever after it finished.
@@ -1410,7 +1437,7 @@ export class AiExplorer {
               <button id="ai-archive-toggle" class="ghost sm">已归档</button>
               <button id="ai-unread-toggle" class="ghost sm ai-unread-toggle" title="只看未读会话">未读 <b id="ai-unread-count">${fmtNum(this.unreadCount())}</b></button>
               ${this.subagentToggleHtml()}
-              <button type="button" class="ghost sm" id="ai-usage" title="在控制台查看当前机器的模型用量">${icon('chart',14)} 模型用量</button>
+      <button type="button" class="ghost sm" id="ai-usage" title="在控制台查看剩余额度和模型用量">${icon('chart',14)} 额度与用量</button>
             </div>
           </div>
           <div class="ai-sess-list" id="ai-list">${this.listHtml()}</div>
@@ -1909,6 +1936,9 @@ export class AiExplorer {
             );
       if (token !== this.st.listToken) return;
       this.st.sessions = Array.isArray(res?.sessions) ? res.sessions : [];
+      // Read the receipt with its own turn, before a fresher detail snapshot
+      // can replace that turn on the selected row.
+      this.seedSeen(this.st.sessions);
       // A list has no reliable active turn ID. For the selected conversation,
       // keep the last detail snapshot and confirm a newer change on its own
       // channel. A delayed list may still update unrelated rows and titles.
@@ -1922,7 +1952,6 @@ export class AiExplorer {
         copyTurnStatus(selected, current);
         if (verify) void this.refreshSelectedStatus();
       }
-      this.seedSeen(this.st.sessions);
       this.st.total = Number.isFinite(res?.total) ? Number(res.total) : this.st.sessions.length;
       if (Array.isArray(res?.providers) && res.providers.length) this.st.providers = res.providers;
       this.st.providersLoaded = this.st.providers.length > 0;
@@ -1985,7 +2014,7 @@ export class AiExplorer {
       }),
     );
     const sessions = results.flatMap((page) => page.sessions);
-    sessions.sort((a, b) => Number(b.pinned === true) - Number(a.pinned === true) || b.updatedAt - a.updatedAt);
+    sessions.sort(compareListRows);
     // Controls target the selected host. Its deferred probe may complete on a later poll.
     const selected = this.host.selectedAgentId?.();
     const providers = results.find(page => page.machineId === selected)?.providers;
@@ -2091,7 +2120,7 @@ export class AiExplorer {
       (!needle || [s.title, s.id, s.cwd, s.projectName].some((v) => v?.toLowerCase().includes(needle))),
     );
     if (this.st.onlyListed) base = base.filter((s) => !!s.pendingApprovals || s.kind === 'subagent' || isClientOrWebSession(s));
-    base.sort((a, b) => Number(!!b.pendingApprovals) - Number(!!a.pendingApprovals));
+    base.sort(compareListRows);
     return base;
   }
 
@@ -2198,7 +2227,7 @@ export class AiExplorer {
           <span class="ai-sess-title truncate">${esc(s.title || s.id)}</span>
           ${approvals ? `<span class="ai-run-approvals">待审批 ${fmtNum(approvals)}</span>` : ''}
           ${!approvals && !questions && !s.queued && status !== 'idle' ? `<span class="session-outcome">${label}</span>` : ''}
-          <span class="ai-sess-time muted tiny">${esc(fmtAgo(s.lastTurnEndedAt || s.updatedAt))}</span>
+          <span class="ai-sess-time muted tiny">${esc(fmtAgo(sessionActivityAt(s)))}</span>
         </span>
         ${info.length ? `<span class="session-note truncate">${esc(info.join(' · '))}</span>` : ''}
       </button>${renameButton('session', s)}</div>`;
@@ -2241,7 +2270,7 @@ export class AiExplorer {
     // worked on must be at the top of the list, not buried under another
     // provider's older groups (that read as "my latest DSH session is missing").
     const newest = (g: Group): number =>
-      g.rows.reduce((max, row) => Math.max(max, row.updatedAt || 0), 0);
+      g.rows.reduce((max, row) => Math.max(max, sessionActivityAt(row)), 0);
     const ordered = [...groups.values()].sort((a, b) => {
       const blocked = Number(b.rows.some(s => s.pendingApprovals)) - Number(a.rows.some(s => s.pendingApprovals));
       if (blocked) return blocked;
@@ -2460,6 +2489,7 @@ export class AiExplorer {
             title="查看或修改本会话的审批设置">${icon('settings', 15)}<span>${approvalMode(this.codexSettings).label}</span></button>` : ''}
         </div>
       </div>
+      ${this.host.shareSession ? `<button id="ai-share" class="ghost" title="分享会话" aria-label="分享会话">${icon('link',17)}<span>分享</span></button>` : ''}
       <button id="ai-side-toggle" class="ghost ai-side-toggle" aria-label="会话管理与信息" title="会话管理、统计、子智能体与队列">${icon('panel',17)}<span>会话信息</span></button>
     </div>`;
   }
@@ -2867,19 +2897,31 @@ export class AiExplorer {
       (this.st.detail?.summary.desktopApprovalsConnected === true);
   }
 
+  private desktopInterruptHint(): string {
+    const summary = this.st.detail?.summary;
+    if (this.st.sel?.provider !== 'codex' || !summary ||
+        !(summary.nativeQueued || (summary.steerTarget === 'desktop' && this.hasActiveTurn()))) return '';
+    const machine = this.desktopMachine();
+    const connected = machine ? this.desktopConnected(machine) : summary.desktopApprovalsConnected;
+    if (!connected) return '桌面端接手的任务需在原客户端中断，或先开启桌面联动。';
+    if (!this.host.canWrite() || !this.providerCaps('codex').interrupt) return '';
+    return '桌面已联动，网页可中断桌面任务，引导仍需在桌面端操作。';
+  }
+
   private desktopApprovalsHtml(): string {
     const machine = this.desktopMachine();
     if (!machine) return '';
     const attempt = this.desktopAttempt?.machine === machine ? this.desktopAttempt : undefined;
     const connected = this.desktopConnected(machine);
     const pending = attempt?.pending;
-    if (this.codexSettings.approvalPolicy === 'never' && !this.approvalCount() && !pending && !attempt?.message) return '';
+    if (this.codexSettings.approvalPolicy === 'never' && !this.approvalCount() && !pending && !attempt?.message &&
+        !this.desktopInterruptHint()) return '';
     const writable = this.host.hasCap('ai') && this.host.canWrite();
     const status = connected ? '已连接' : pending ? '连接中…' : '未连接';
     const label = esc(this.host.machineName?.() || machine);
     const description = connected
-      ? `已连接「${label}」的 Codex 桌面端。需要人工确认的请求会显示在会话顶部。`
-      : `通过 AIOmne 启动「${label}」的 Codex。若已打开，请等任务结束后正常退出再连接。不会强制重启或自动批准。也可以照常从原版入口启动，审批需在桌面端处理，无法同步到网页。`;
+      ? `已连接「${label}」的 Codex 桌面端。需要人工确认的请求会显示在会话顶部。联动后可在网页中断桌面任务，引导仍需在桌面端操作。`
+      : `通过 AIOmne 启动「${label}」的 Codex。若已打开，请等任务结束后正常退出再连接。不会强制重启或自动批准。从原版入口启动时，审批无法同步到网页，桌面任务需在原客户端中断。`;
     return `<details class="desktop-approvals" data-connected="${connected}"${pending || (!connected && attempt?.message) ? ' open' : ''}>
       <summary>桌面审批 <span>${status}</span></summary>
       <div class="desktop-approvals-body">
@@ -3387,7 +3429,7 @@ export class AiExplorer {
       <div class="ai-dh-actions" id="ai-dh-actions">${this.manageActionsHtml(this.selectedSummary() ?? detail.summary)}</div>
       <div class="muted tiny mono session-id">${esc(detail.summary.id)}</div>
       <div class="card ai-card mu-card">
-        <div class="card-h"><span>模型用量</span><button type="button" id="ai-usage-refresh" class="ghost right" aria-label="刷新模型用量">${icon('refresh',15)}</button></div>
+        <div class="card-h"><span>额度与用量</span><button type="button" id="ai-usage-refresh" class="ghost right" aria-label="刷新额度和用量">${icon('refresh',15)}</button></div>
         <div class="mu-body" id="ai-model-usage"></div>
       </div>
       <div class="card ai-card"><div class="card-h"><span>运行环境</span></div><div id="ai-control-info">${this.controlInfoHtml(
@@ -3667,6 +3709,11 @@ export class AiExplorer {
       : '将输入的文字补充到当前回合，不会改动已排队的消息';
   }
 
+  private interruptTitle(reasons: string[]): string {
+    if (reasons.length) return reasons.join(' · ');
+    return this.st.sel?.provider === 'codex' ? '中断当前任务及本轮创建且仍在运行的子任务' : '中断当前任务';
+  }
+
   private draftPlaceholder(canSend: boolean, canSteer: boolean): string {
     if (canSend && this.st.attachments.length && !this.controlReasons('queue').length) return '图片可直接发送或排队，文字选填';
     if (canSend) return '输入消息，Ctrl / ⌘ + Enter 发送';
@@ -3730,8 +3777,8 @@ export class AiExplorer {
           )}">排队</button>
           <button id="ai-btn-steer" class="ghost" aria-describedby="ai-runline" ${canSteer && !busy ? '' : 'disabled'}
             title="${esc(this.steerTitle(steerReasons))}">引导</button>
-          <button id="ai-btn-interrupt" class="ghost danger" ${canInterrupt && !busy ? '' : 'disabled'} title="${esc(
-            canInterrupt ? '中断当前任务' : interruptReasons.join(' · '),
+          <button id="ai-btn-interrupt" aria-describedby="ai-runline" class="ghost danger" ${canInterrupt && !busy ? '' : 'disabled'} title="${esc(
+            this.interruptTitle(interruptReasons),
           )}">中断</button>
           <button id="ai-adv-toggle" aria-label="会话设置" type="button" class="ghost sm ai-adv-toggle"
             title="${this.st.sel?.provider === 'codex' ? '模型和推理强度，审批设置在会话顶部' : '模型、推理强度、权限和审批选项'}">${icon('settings')}<span>设置</span></button>
@@ -3772,8 +3819,11 @@ export class AiExplorer {
     }
     if (this.st.detail?.summary.nativeQueued) bits.push(`<span class="ai-native-queue">${NATIVE_QUEUE_NOTE}</span>`);
     else if (this.st.runNote && this.st.runState !== 'idle') bits.push(`<span class="muted tiny">${esc(this.st.runNote)}</span>`);
+    const desktopHint = this.desktopInterruptHint();
+    if (desktopHint) bits.push(`<span class="muted">${esc(desktopHint)}</span>`);
     if (this.st.busyOp === 'steer') bits.push('<span>正在提交引导…</span>');
-    else if (this.st.busyOp === 'interrupt' && this.st.sel?.provider === 'codex') bits.push('<span>正在中断并检查会话占用…</span>');
+    else if (this.st.busyOp === 'interrupt') bits.push(this.st.sel?.provider === 'codex'
+      ? '<span>正在中断并检查会话占用…</span>' : '<span>正在确认任务是否已中断…</span>');
     else if (this.st.busyOp === 'attach') bits.push('<span>正在读取附件…</span>');
     else if (!this.st.busyOp && this.st.attachments.length && this.controlReasons('queue').includes(IMAGE_QUEUE_UNAVAILABLE)) {
       bits.push(`<span class="muted">${IMAGE_QUEUE_UNAVAILABLE}</span>`);
@@ -4146,6 +4196,7 @@ export class AiExplorer {
         else this.paintTimeline();
         this.paintSide();
       }
+      if (this.isReadingDetail()) this.markSeen(detail.summary);
       this.attachWatchIfLive();
     } catch (e) {
       if (token !== this.st.loadToken) return;
@@ -4205,6 +4256,7 @@ export class AiExplorer {
       this.mergeSideEvents(this.st.events);
       this.st.runNote = `共 ${fmtNum(this.st.eventsTotal)} 条事件，已显示最新 ${fmtNum(this.st.loadedCount)} 条`;
       this.st.detailLoading = false;
+      if (this.isReadingDetail()) this.markSeen(detail.summary);
       this.paintDetail();
       this.attachWatchIfLive();
     } catch (e) {
@@ -4515,6 +4567,7 @@ export class AiExplorer {
     const btn = (id: string, label: string, title: string, enabled: boolean, cls = 'ghost sm'): string =>
       `<button id="${id}" class="${cls}" ${enabled && !busy ? '' : 'disabled'} title="${esc(title)}">${esc(label)}</button>`;
     return [
+      this.host.shareSession ? btn('ai-act-share', '分享会话', '生成一次性限时链接', true) : '',
       btn('ai-act-rename', '重命名对话', '修改当前对话的标题', this.host.canWrite()),
       s.cwd ? btn('ai-act-project-rename', '重命名项目', '修改当前项目的显示名称', this.host.canWrite()) : '',
       btn('ai-act-pin', s.pinned ? '取消置顶' : '置顶', 'pin/unpin via ai.meta', true),
@@ -4755,18 +4808,25 @@ export class AiExplorer {
     const session = this.st.detail?.summary;
     if (!sel || !session || !el || !refresh || refresh.disabled) return;
     refresh.disabled = true;
-    if (!el.innerHTML) el.innerHTML = '<div class="mu-note">正在统计本会话…</div>';
+    if (!el.innerHTML) el.innerHTML = '<div class="mu-note">正在读取额度和用量…</div>';
+    const machineId = this.host.selectedAgentId?.() ?? undefined;
+    const current = { ...session, machineId };
+    const recent = sel.provider === 'codex' ? quotaSources(this.st.sessions.filter(s =>
+      !s.machineId || s.machineId === machineId)) : [];
+    const sources = [current, ...recent.filter(s => s.id !== sel.id).map(s => ({ ...s, machineId }))];
     let result: AiUsageData | undefined;
     try {
       result = await this.host.call<AiUsageData>('ai.usage', {
-        sessionIds: [{ id: sel.id, provider: sel.provider }],
+        sessionIds: sources.map(({ id, provider }) => ({ id, provider })),
       }, 90000);
     } catch { /* Show a local retry without breaking the open conversation. */ }
     if (el !== document.getElementById('ai-model-usage') || this.st.sel !== sel) return;
     refresh.disabled = false;
+    const limits = currentLimits(sources, s => result?.modelsBySession?.find(r => r.provider === s.provider && r.id === s.id));
     const detail = result?.modelsBySession?.find(s => s.provider === sel.provider && s.id === sel.id);
-    const report = usageReport([session], () => detail ?? (result && !result.modelsBySession ? 'unsupported' : 'failed'));
-    el.innerHTML = usageHtml(report, { single: true });
+    const report = usageReport([current], () => detail ?? (result && !result.modelsBySession ? 'unsupported' : 'failed'), Date.now(), limits);
+    const note = limits.length || !detail ? '' : sel.provider === 'codex' ? '暂无有效额度快照' : '该客户端未提供额度数据';
+    el.innerHTML = (note ? `<div class="mu-note">${note}</div>` : '') + usageHtml(report, { single: true });
     // A legacy agent may know the session totals without any per-model data.
     const stats = this.st.stats;
     if (report.unsupported && stats && (stats.inputTokens || stats.outputTokens || stats.cachedTokens)) {
@@ -4929,7 +4989,6 @@ export class AiExplorer {
     this.st.newOpen = false;
     this.stopCatchUp();
     this.statusRequest = undefined;
-    this.flushSeen();
     this.detachWatch();
     this.stopApprovalPoll();
     if (this.approvalTimer !== undefined) {
@@ -5301,10 +5360,6 @@ export class AiExplorer {
       return;
     }
     this.st.seen.add(key);
-    // Output that arrives in the open session is read as it lands.
-    if (this.st.sel && this.isReadingDetail()) {
-      this.markSeen({ ...this.st.sel, updatedAt: ev.time || this.st.detail?.summary.updatedAt });
-    }
     const kinds = this.activeKinds();
     const kindAllowed = !kinds.length || kinds.includes(ev.kind);
     const previousProgress = this.progressTurn();
@@ -5341,6 +5396,7 @@ export class AiExplorer {
       void this.refreshSelectedStatus();
       return;
     }
+    if (this.st.sel?.provider !== 'codex' && ev.kind === 'turn.start') this.turnStartClock++;
     if (this.st.sel?.provider === 'codex') {
       const completed = ev.kind === 'turn.end' || (ev.kind === 'error' &&
         (ev.control?.method === 'turn/completed' || ev.control?.turnFailed === true));
@@ -5364,13 +5420,15 @@ export class AiExplorer {
           summary.status = ev.kind === 'turn.start' ? 'active' : 'idle';
           const c = ev.control;
           summary.lastTurnEndedAt = completed && typeof c?.completedAt === 'number' && c.completedAt > 0
-            ? c.completedAt : undefined;
+            ? c.completedAt : ev.kind === 'turn.end' && ev.seq >= 0 && !isLiveChunk(ev) && ev.time > 0
+              ? ev.time : undefined;
           summary.lastTurnStatus = !completed ? 'inProgress'
             : c?.interrupted || c?.aborted || c?.status === 'interrupted' ? 'interrupted'
             : ev.kind === 'error' || c?.status === 'failed' || c?.appServerClosed ||
               (typeof c?.exitCode === 'number' && c.exitCode !== 0) ? 'failed'
             : c?.status === 'completed' || c?.exitCode === 0 ? 'completed' : 'unknown';
           if (ev.kind === 'turn.start' && ev.control?.source === 'codex.appserver') summary.steerTarget = 'agent';
+          if (completed && this.isReadingDetail()) this.markSeen(summary);
           const selected = this.selectedSummary();
           if (selected) {
             copyTurnStatus(selected, summary);
@@ -5898,47 +5956,50 @@ export class AiExplorer {
       this.paintControls();
       return;
     }
+    this.statusRequest = undefined;
     this.st.busyOp = 'interrupt';
-    const target = this.st.detail?.summary.activeTurnId;
+    const summary = this.st.detail?.summary;
+    const target = summary?.activeTurnId;
+    const expectedTurnId = sel.provider === 'codex' && summary?.steerTarget !== 'cli' ? target : undefined;
     const starts = this.turnStartClock;
     // An early turn.end clears the ID but the handoff result still matters.
-    const current = () => this.st.sel === sel && (sel.provider !== 'codex' || (this.turnStartClock === starts &&
-      (!this.st.detail?.summary.activeTurnId || this.st.detail.summary.activeTurnId === target)));
+    const current = () => this.st.sel === sel && this.turnStartClock === starts &&
+      (!this.st.detail?.summary.activeTurnId || this.st.detail.summary.activeTurnId === target);
     this.st.lastError = '';
     this.paintControls();
     try {
-      const res = await this.host.call<Partial<AiInterruptData>>('ai.interrupt', { provider: sel.provider, id: sel.id }, 60_000);
+      const res = await this.host.call<Partial<AiInterruptData>>('ai.interrupt', {
+        provider: sel.provider, id: sel.id, ...(expectedTurnId ? { expectedTurnId } : {}),
+        ...(sel.provider === 'codex' ? { includeSubagents: true } : {}),
+      }, 60_000);
       if (!current()) return;
-      if (sel.provider === 'codex') {
-        const message = codexInterruptNote(res);
-        this.st.runNote = res.queuedDropped ? `${message} · 已取消 ${res.queuedDropped} 条排队消息` : message;
-        this.host.toast(this.st.runNote);
-      } else if (res.interrupted) {
-        const bits: string[] = ['interrupt requested'];
-        if (res.pid !== undefined) bits.push(`pid ${String(res.pid)}`);
-        if (res.via) bits.push(res.via);
-        if (res.queuedDropped) bits.push(`${res.queuedDropped} queued message(s) dropped`);
-        this.st.runNote = bits.join(' · ');
-        this.host.toast('interrupt requested');
-      } else {
-        this.st.runNote = 'no active AIOmne-driven run to interrupt';
-        this.host.toast('no active run to interrupt');
+      const latest = this.st.detail?.summary;
+      const observed = target && this.closedTurns.has(target) ? latest?.lastTurnStatus : undefined;
+      const outcome = observed === 'interrupted' || observed === 'completed' || observed === 'failed' ? observed : res.outcome;
+      if (latest && expectedTurnId && latest.activeTurnId === expectedTurnId && outcome && outcome !== 'notActive') {
+        const changed = this.syncCodexTurn({ ...latest, status: 'idle', activeTurnId: undefined, steerTarget: undefined,
+          lastTurnStatus: outcome, lastTurnEndedAt: undefined }, ++this.snapshotClock);
+        if (changed) {
+          this.paintList();
+          this.paintTimeline();
+          this.paintOverview();
+        }
       }
-      // An interrupt acknowledgement does not yet identify the turn outcome.
-      if (sel.provider !== 'codex') {
-        this.st.runState = 'idle';
-        this.stopApprovalPoll();
-      }
-      this.scheduleApprovalRefresh(200);
+      this.st.runNote = interruptNote({ ...res, outcome });
+      const warning = res.subagentsUnconfirmed && res.subagentsUnconfirmed > 0
+        ? `${res.subagentsUnconfirmed} 个子任务尚未确认停止，请检查子任务状态。` : '';
+      if (warning) this.st.lastError = warning;
+      this.host.toast(warning ? this.st.runNote + ' · ' + warning : this.st.runNote);
     } catch (e) {
       if (!current() || (sel.provider === 'codex' && target && this.closedTurns.has(target))) return;
-      this.st.runState = 'error';
+      // A control error is not a provider failure. The original task may still be running.
       this.st.lastError = errorText(e);
       this.host.reportError('ai.interrupt', e);
     } finally {
       if (this.st.sel === sel) {
         this.st.busyOp = '';
         this.paintControls();
+        if (current()) void this.refreshSelectedStatus();
       }
     }
   }
@@ -6090,7 +6151,7 @@ export class AiExplorer {
     setBtn(
       'ai-btn-interrupt',
       interruptReasons.length === 0,
-      interruptReasons.length ? interruptReasons.join(' · ') : '中断当前任务',
+      this.interruptTitle(interruptReasons),
     );
     const runline = document.getElementById('ai-runline');
     if (runline) runline.innerHTML = this.runLineHtml();
@@ -6506,6 +6567,12 @@ export class AiExplorer {
     };
     for (const button of [document.getElementById('ai-act-rename'), document.querySelector<HTMLElement>('#ai-dh [data-rename]')]) {
       if (button) button.onclick = () => edit('session');
+    }
+    for (const share of [document.getElementById('ai-share'), document.getElementById('ai-act-share')]) {
+      if (share) share.onclick = () => {
+        const summary = this.selectedSummary();
+        if (summary) this.host.shareSession?.(summary, this.providerCaps(summary.provider).send);
+      };
     }
     const projectRename = document.getElementById('ai-act-project-rename');
     if (projectRename) projectRename.onclick = () => edit('project');

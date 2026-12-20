@@ -80,20 +80,30 @@ function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
+/** Legacy agents may report a sidebar touch or a file write as updatedAt. */
+export function sessionActivityAt(session: ProjectSession): number {
+  if (projectStatus(session) !== 'active' && session.lastTurnEndedAt) return session.lastTurnEndedAt;
+  return session.updatedAt || session.createdAt || 0;
+}
+
+export function compareSessionActivity(a: ProjectSession, b: ProjectSession): number {
+  return sessionActivityAt(b) - sessionActivityAt(a) || (b.createdAt || 0) - (a.createdAt || 0) ||
+    compare(a.provider, b.provider) || compare(a.id, b.id) || compare(a.machineId || '', b.machineId || '');
+}
+
 /** The caller controls visibility. Each supplied session belongs to exactly one project and status. */
 export function buildProjects<T extends ProjectSession>(
   sessions: readonly T[], selectedMachineId?: string | null,
 ): ProjectGroup<T>[] {
   const projects = new Map<string, ProjectGroup<T>>();
   // Use the most recent spelling of a path, even when providers disagree on casing.
-  const recent = [...sessions].sort((a, b) =>
-    b.updatedAt - a.updatedAt || compare(a.provider, b.provider) || compare(a.id, b.id));
+  const recent = [...sessions].sort(compareSessionActivity);
   for (const session of recent) {
     const location = projectLocation(session, selectedMachineId);
     let project = projects.get(location.key);
     if (!project) {
       project = {
-        ...location, name: session.projectName || location.name, machine: '', providers: [], updatedAt: session.updatedAt,
+        ...location, name: session.projectName || location.name, machine: '', providers: [], updatedAt: sessionActivityAt(session),
         total: 0, active: 0, done: 0, idle: 0, stopped: 0, pending: 0, queued: 0, pendingQuestions: 0, pendingApprovals: 0, sessions: [],
       };
       projects.set(location.key, project);

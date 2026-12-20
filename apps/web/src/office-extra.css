@@ -1,0 +1,59 @@
+.office-sheets, .office-slides {
+  width: 100%;
+  min-width: 0;
+  background: #fff;
+  color: #172237;
+  color-scheme: light;
+  overflow-wrap: anywhere;
+  font: 16px/1.6 system-ui, sans-serif;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.office-sheets small, .office-slides small {
+  display: block;
+  font-size: 13px;
+  color: #526175;
+  padding: 10px 14px;
+}
+.office-sheets select {
+  display: block;
+  margin: 14px 14px 0;
+  max-width: calc(100% - 28px);
+  min-height: 44px;
+  border: 1px solid #b8d9cd;
+  border-radius: 8px;
+  padding: 6px 12px;
+  font-size: 16px;
+  background: #edf9f4;
+  color: #0d6346;
+}
+.office-sheets { padding: 1px 0 12px; }
+.office-sheets p { margin: 10px 14px; }
+.office-grid { width: 100%; overflow-x: auto; overscroll-behavior-x: contain; }
+.office-grid table {
+  width: max-content;
+  min-width: 100%;
+  border-spacing: 0;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.office-grid :is(td, th) {
+  padding: 7px 12px;
+  border: solid #dfe6ec;
+  border-width: 0 1px 1px 0;
+  white-space: pre-wrap;
+  min-width: 64px;
+  max-width: 260px;
+}
+.office-grid th {
+  font-weight: 500;
+  font-size: 13px;
+  color: #526175;
+  background: #f1f5f9;
+}
+.office-grid th:first-child { position: sticky; left: 0; min-width: 38px; }
+.office-slides section { padding: 18px clamp(16px, 5%, 54px) 28px; border-top: 6px solid #e7ebf1; }
+.office-slides section small { padding: 0; font-variant-numeric: tabular-nums; color: #9f4629; }
+.office-slides p { margin: 8px 0; white-space: pre-wrap; }
+.office-slides p:first-of-type { font-size: 1.35em; font-weight: 650; }
+.office-slides img { display: block; margin: 14px auto 0; max-width: 100%; height: auto; }

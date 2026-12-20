@@ -6,13 +6,19 @@ const MiB = 1024 * 1024;
 // Both the file and the encrypted envelope use base64. Stay below a 1 MiB frame.
 const CHUNK = 384 * 1024;
 export const DOWNLOAD_LIMIT = 64 * MiB;
-export const PREVIEW_LIMIT = { image: 16 * MiB, html: 12 * MiB, text: 2 * MiB, pdf: 24 * MiB, file: 0 };
+export const PREVIEW_LIMIT = {
+  image: 16 * MiB, html: 12 * MiB, markdown: 2 * MiB, text: 2 * MiB,
+  pdf: 24 * MiB, docx: 16 * MiB, xlsx: 16 * MiB, pptx: 16 * MiB, file: 0,
+};
 export const INLINE_LIMIT = 4 * MiB;
 type Stat = OpMap['fs.stat']['data'];
 
 const types: Record<string, string> = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', jfif: 'image/jpeg', png: 'image/png', webp: 'image/webp', bmp: 'image/bmp',
   avif: 'image/avif', ico: 'image/x-icon', gif: 'image/gif', svg: 'image/svg+xml', pdf: 'application/pdf',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
 };
 function extension(path: string): string {
   return path.slice(path.lastIndexOf('.') + 1).toLowerCase();

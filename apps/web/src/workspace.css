@@ -485,3 +485,16 @@ select option { color: var(--text); background: var(--bg-2); }
   .ai-composer .ai-opt { flex: 1 1 130px; }
   .ai-composer .ai-compose-opts { flex-wrap: wrap; }
 }
+
+#link-manager-open, #ai-share { display: inline-flex; align-items: center; justify-content: center; flex: none; gap: 6px; font-size: 13px; min-height: 34px; white-space: nowrap; }
+.link-notice { display: grid; place-items: center; min-height: 100dvh; padding: 20px; text-align: center; }
+.link-notice svg { width: 38px; }
+.link-notice h1 { font-size: 20px; margin: 12px auto; }
+.link-notice p { color: var(--muted); line-height: 1.7; }
+@media (max-width: 990px) {
+  #link-manager-open span, #ai-share span { display: none; }
+  #link-manager-open, #ai-share { padding: 0; width: 34px; }
+}
+@media (max-width: 460px) {
+  .shell > header .brand, .shell > header #busy-slot, .shell > header #conn-status { display: none; }
+}

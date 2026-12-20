@@ -1,7 +1,7 @@
 import type { AiRateLimitSnapshot, AiSessionUsage, AiUsageArgs, AiUsageData } from '@aiomne/protocol';
 import { clientName, esc, fmtCompact, fmtNum } from './ai-format.js';
 import { icon } from './icons.js';
-import type { ProjectSession } from './project-index.js';
+import { compareSessionActivity, type ProjectSession } from './project-index.js';
 
 export type UsageRequest = (machineId: string, ids: NonNullable<AiUsageArgs['sessionIds']>) => Promise<AiUsageData>;
 type Reference = Pick<ProjectSession, 'provider' | 'id' | 'machineId'>;
@@ -17,7 +17,7 @@ interface ModelRow extends Totals {
   sessions: Set<string>;
   estimated: boolean;
 }
-type Snapshot = AiRateLimitSnapshot & { provider: string; machine?: string };
+type Snapshot = AiRateLimitSnapshot & { provider: string; machine?: string; machineId?: string };
 type Result = AiSessionUsage | 'unsupported' | 'failed';
 interface Entry { stamp: string; result: Result; at: number }
 
@@ -41,7 +41,7 @@ export class ModelUsageStore {
     return this.entries.get(usageKey(s))?.result;
   }
 
-  load(sessions: ProjectSession[], request: UsageRequest, onChange: () => void): void {
+  load(sessions: ProjectSession[], request: UsageRequest, onChange: () => void, preview = false): void {
     // Refresh the latest selection if it changed during a batch.
     this.repaint = onChange;
     const batches = new Map<string, ProjectSession[]>();
@@ -53,7 +53,7 @@ export class ModelUsageStore {
       this.legacy.delete(id);
       const cached = this.entries.get(usageKey(s));
       if (cached && now - cached.at < 60000 &&
-        (typeof cached.result === 'string' || cached.stamp === stamp(s))) continue;
+        (preview || typeof cached.result === 'string' || cached.stamp === stamp(s))) continue;
       if (cached && cached.stamp === stamp(s) && s.status !== 'active' && typeof cached.result !== 'string' && !cached.result.partial) continue;
       const batch = batches.get(id) ?? [];
       if (batch.length < BATCH_SIZE) batch.push(s);
@@ -85,6 +85,43 @@ export class ModelUsageStore {
   }
 }
 
+/** Only Codex currently records account limits. A closed dashboard does not
+ * need to scan every transcript or wait for the detailed Token breakdown. */
+export function quotaSources(sessions: readonly ProjectSession[]): ProjectSession[] {
+  const byMachine = new Map<string, ProjectSession[]>();
+  for (const s of sessions) {
+    if (s.provider !== 'codex' || s.hidden || s.archived || s.kind === 'subagent') continue;
+    const id = s.machineId ?? '';
+    const rows = byMachine.get(id) ?? [];
+    rows.push(s);
+    byMachine.set(id, rows);
+  }
+  return [...byMachine.values()].flatMap(rows => rows.sort(compareSessionActivity).slice(0, 3));
+}
+
+/** Keep account windows separate from project/session Token totals. Pick the
+ * latest snapshot first so an expired window cannot revive an older value. */
+export function currentLimits(sessions: readonly ProjectSession[], read: (s: ProjectSession) => Result | undefined,
+  now = Date.now()): Snapshot[] {
+  const snapshots = new Map<string, Snapshot>();
+  for (const s of sessions) {
+    if (s.hidden) continue;
+    const result = read(s);
+    if (!result || typeof result === 'string') continue;
+    for (const snapshot of result.limits ?? []) {
+      const id = JSON.stringify([s.machineId, s.provider, snapshot.limitId]);
+      if (Number.isFinite(snapshot.updatedAt) && snapshot.updatedAt > (snapshots.get(id)?.updatedAt ?? 0)) {
+        snapshots.set(id, { ...snapshot, machineId: s.machineId, machine: s.machine, provider: s.provider });
+      }
+    }
+  }
+  return [...snapshots.values()].map(s => ({ ...s, windows: s.windows.filter(w =>
+    Number.isFinite(w.resetsAt) && w.resetsAt > now && Number.isFinite(w.windowMinutes) && w.windowMinutes > 0 &&
+    Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100)
+    .sort((a, b) => a.windowMinutes - b.windowMinutes) })).filter(s => s.windows.length)
+    .sort((a, b) => (a.machine ?? '').localeCompare(b.machine ?? '') || a.limitId.localeCompare(b.limitId));
+}
+
 function bucket() {
   return { tokens: empty(), rows: new Map<string, ModelRow>(), covered: 0 };
 }
@@ -95,10 +132,10 @@ function sortedRows(rows: Map<string, ModelRow>) {
 
 /** Retain membership so a model can be used to drill into a session even
  * when its *current* model differs from the one that consumed the tokens. */
-export function usageReport(sessions: ProjectSession[], read: (s: ProjectSession) => Result | undefined, now = Date.now()) {
+export function usageReport(sessions: ProjectSession[], read: (s: ProjectSession) => Result | undefined,
+  now = Date.now(), limits = currentLimits(sessions, read, now)) {
   const all = bucket();
   const byProvider = new Map<string, ReturnType<typeof bucket>>();
-  const snapshots = new Map<string, Snapshot>();
   let failed = 0, unsupported = 0, partial = 0, pending = 0;
   const seen = new Set<string>();
   for (const s of sessions) {
@@ -110,12 +147,6 @@ export function usageReport(sessions: ProjectSession[], read: (s: ProjectSession
     if (result === 'unsupported') { unsupported++; continue; }
     if (result === 'failed') { failed++; continue; }
     if (result.partial) partial++;
-    for (const snapshot of result.limits ?? []) {
-      const id = JSON.stringify([s.machineId, s.provider, snapshot.limitId]);
-      if (snapshot.updatedAt > (snapshots.get(id)?.updatedAt ?? 0)) {
-        snapshots.set(id, { ...snapshot, machine: s.machine, provider: s.provider });
-      }
-    }
     let client: ReturnType<typeof bucket> | undefined;
     for (const { model, tokens: t, estimated } of result.models) {
       const name = model?.trim() || '未知模型';
@@ -147,8 +178,6 @@ export function usageReport(sessions: ProjectSession[], read: (s: ProjectSession
       }
     }
   }
-  const limits = [...snapshots.values()].map(s => ({ ...s, windows: s.windows.filter(w =>
-    w.resetsAt > now && w.windowMinutes > 0 && w.usedPercent >= 0 && w.usedPercent <= 100) })).filter(s => s.windows.length);
   // A limit snapshot is account information, not another client or billable
   // call. Keep it under the client even if no session reports tokens yet.
   for (const { provider } of limits) {
@@ -167,14 +196,20 @@ const date = (ms: number) => new Date(ms).toLocaleString('zh-CN',
 function limitHtml(s: Snapshot): string {
   const prefix = s.provider + '_';
   const label = s.limitId === s.provider ? '' : s.limitId.startsWith(prefix) ? s.limitId.slice(prefix.length) : s.limitId;
-  return `<section class="mu-limit"><div><strong>共享额度${label ? ' · ' + esc(label) : ''}</strong>
+  return `<section class="mu-limit"><div class="mu-limit-name"><strong>${esc(clientName(s.provider))} 共享额度${label ? ' · ' + esc(label) : ''}</strong>
     <small>${s.machine ? esc(s.machine) + ' · ' : ''}${date(s.updatedAt)} 快照</small></div>
     ${s.windows.map(w => {
       const n = w.windowMinutes;
       const label = n % 1440 === 0 ? `${n / 1440} 天` : n % 60 === 0 ? `${n / 60} 小时` : `${n} 分钟`;
-      return `<div class="mu-window"><span>${label}已用 <b>${w.usedPercent}%</b></span>
-        <progress value="${w.usedPercent}" max="100"></progress><small>${date(w.resetsAt)} 重置</small></div>`;
+      const left = 100 - w.usedPercent;
+      const pct = left > 0 && left < .1 ? '&lt;0.1' : left < 100 && left > 99.9 ? '&gt;99.9' : +left.toFixed(2);
+      return `<div class="mu-window" data-level="${left === 0 ? 'empty' : left <= 10 ? 'low' : 'normal'}">
+        <span>${label}剩余 <b>${pct}%</b></span><small>${date(w.resetsAt)} 重置</small></div>`;
     }).join('')}</section>`;
+}
+
+export function quotaHtml(limits: Snapshot[]): string {
+  return limits.length ? `<div class="mu-quotas">${limits.map(limitHtml).join('')}</div>` : '';
 }
 
 function parts(t: Totals): string {
@@ -186,12 +221,14 @@ function amounts(t: Totals) {
   return `data-total="${t.total}" data-input="${t.input}" data-output="${t.output}" data-cached="${t.cached}"`;
 }
 
-function share(t: Totals, base: number, of: string) {
-  const pct = t.total / base * 100;
-  const percent = (pct < .1 ? '&lt;0.1' : +pct.toFixed(1)) + '%';
-  return `<span class="mu-share" title="占${esc(of)}用量 ${percent}">
-    <span><b>${fmtNum(t.total)}</b><small>${percent}</small></span>
-    <span class="mu-bar"><i style="width:${pct}%"></i></span></span>`;
+function tokenTotal(t: Totals, client?: Report['clients'][number]) {
+  let comparison = '';
+  if (client && client.rows.length > 1) {
+    const pct = t.total / client.tokens.total * 100;
+    const value = pct < .1 ? '&lt;0.1' : pct > 99.9 ? '&gt;99.9' : +pct.toFixed(1);
+    comparison = `<small>占 ${esc(clientName(client.provider))} 用量 ${value}%</small>`;
+  }
+  return `<span class="mu-total"><b>${fmtNum(t.total)}<span> Token</span></b>${comparison}</span>`;
 }
 
 interface UsageOptions {
@@ -200,31 +237,31 @@ interface UsageOptions {
   single?: boolean;
 }
 
-function clientHtml(client: Report['clients'][number], total: number, index: number, options: UsageOptions) {
-  const { provider, tokens, rows, covered, limits } = client;
+function clientHtml(client: Report['clients'][number], index: number, options: UsageOptions) {
+  const { provider, tokens, rows, covered } = client;
+  if (!rows.length) return '';
   const { single, selected, expanded } = options;
   const name = clientName(provider);
   const open = single || expanded?.has(provider) === true;
   const active = selected?.provider === provider;
-  const quotas = open && limits.length ? `<div class="mu-quotas">${limits.map(limitHtml).join('')}</div>` : '';
   const list = open ? rows.map(r => {
     const tag = single ? 'div' : 'button';
     const pressed = single ? '' : ` type="button" aria-pressed="${active && selected.name === r.name}"`;
     return `<${tag} class="mu-row"${pressed} data-usage-provider="${esc(provider)}" data-usage-model="${esc(r.name)}" ${amounts(r)} data-sessions="${r.sessions.size}">
       <span class="mu-name"><strong>${esc(r.name)}</strong>${r.estimated ? '<em>估算</em>' : ''}
         ${single ? '' : `<small>${r.sessions.size} 个会话</small>`}</span>
-      ${share(r, tokens.total, single ? '本会话' : name)}${parts(r)}</${tag}>`;
+      ${tokenTotal(r, single ? undefined : client)}${parts(r)}</${tag}>`;
   }).join('') : '';
-  if (single) return quotas + list;
+  if (single) return list;
   const id = 'mu-models-' + index;
   return `<div class="mu-client">
     <button class="mu-row mu-client-head" type="button" data-usage-client="${esc(provider)}" aria-expanded="${open}"
       aria-controls="${id}" ${amounts(tokens)} data-sessions="${covered}" data-models="${rows.length}">
       <span class="mu-client-name">${icon('chevron', 16)}<span><strong>${esc(name)}</strong>
-        <small>${rows.length ? `${rows.length} 个模型 · ${fmtNum(covered)} 个会话` : '仅有额度记录'}</small></span></span>
-      ${rows.length ? share(tokens, total, '全部') + parts(tokens) : '<span class="mu-share">暂无 Token 记录</span>'}
+        <small>${rows.length} 个模型 · ${fmtNum(covered)} 个会话</small></span></span>
+      ${tokenTotal(tokens)}${parts(tokens)}
     </button>
-    <div id="${id}" class="mu-models" role="group" aria-label="${esc(name)} 的额度和模型"${open ? '' : ' hidden'}>${quotas}${list}</div>
+    <div id="${id}" class="mu-models" role="group" aria-label="${esc(name)} 的模型"${open ? '' : ' hidden'}>${list}</div>
   </div>`;
 }
 
@@ -240,13 +277,13 @@ export function usageHtml(report: Report, options: UsageOptions = {}): string {
   const headline = rows.length ? `<div class="mu-summary">
     <span>累计 <b title="${fmtNum(tokens.total)}">${fmtCompact(tokens.total)}</b> Token</span>
     <small>${single ? '' : `${clients.length} 个客户端 · `}${rows.length} 个模型${single ? '' : ` · ${covered} / ${sessions} 个会话有用量记录`}</small></div>` : '';
-  const list = clients.map((client, index) => clientHtml(client, tokens.total, index, options)).join('');
+  const list = clients.map((client, index) => clientHtml(client, index, options)).join('');
   const emptyText = !sessions ? '当前筛选下没有会话' : '暂无可用的模型用量记录';
-  const help = single ? '' : '展开客户端查看额度和模型，点击模型筛选下方列表。模型占比按所属客户端计算。';
-  return `${headline}
+  const help = single ? '' : '展开客户端查看模型，点击模型筛选下方列表。';
+  return `${quotaHtml(report.limits)}${headline}
     ${notes ? `<div class="mu-note" role="status">${notes}</div>` : ''}
-    ${rows.length ? `<div class="mu-table"><div class="mu-labels"><span>${single ? '模型' : '客户端 / 模型'}</span><span>总 Token · 占比</span><span>输入</span><span>输出</span><span>缓存读取</span></div>
+    ${rows.length ? `<div class="mu-table"><div class="mu-labels"><span>${single ? '模型' : '客户端 / 模型'}</span><span>总 Token</span><span>输入</span><span>输出</span><span>缓存读取</span></div>
       ${list}${!single ? `<div class="mu-sum"><b>合计</b><b>${fmtNum(tokens.total)}</b>${parts(tokens)}</div>` : ''}</div>
       <div class="mu-foot">${help}输入不含缓存读取。${rows.some(r => r.estimated) ? '估算按会话模型归类。' : ''}</div>` :
-      (list || (!pending && !failed && !unsupported ? `<div class="mu-empty">${emptyText}</div>` : ''))}`;
+      (!report.limits.length && !pending && !failed && !unsupported ? `<div class="mu-empty">${emptyText}</div>` : '')}`;
 }

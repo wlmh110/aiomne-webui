@@ -1,0 +1,37 @@
+.office-word {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  background: #fff;
+  color: #202832;
+  color-scheme: light;
+  padding: 40px max(30px, calc((100% - 760px) / 2)) 64px;
+  font: 16px/1.75 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  text-align: start;
+  overflow-wrap: anywhere;
+  -webkit-text-size-adjust: 100%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.office-word :is(p,h1,h2,h3,h4,h5,h6) { white-space: pre-wrap; tab-size: 4; }
+.office-word p { margin: 0 0 .8em; }
+.office-word :is(h1,h2,h3,h4,h5,h6) { color: #182f4b; line-height: 1.38; margin: 1.4em 0 .6em; }
+.office-word h1 { font-size: 1.75em; }
+.office-word h2 { font-size: 1.4em; }
+.office-word h3 { font-size: 1.2em; }
+.office-word :is(h4,h5,h6) { font-size: 1em; }
+.office-word > :first-child { margin-top: 0; }
+.office-word > :last-child { margin-bottom: 0; }
+.office-word :is(ul,ol) { margin: .7em 0; padding-inline-start: 1.6em; }
+.office-word li + li { margin-top: .25em; }
+.office-word :is(li,td,th) > :is(p,h1,h2,h3,h4,h5,h6) { margin: 0; }
+.office-word img { max-width: 100%; height: auto; vertical-align: middle; }
+.office-word-missing { color: #66707f; font-size: .9em; }
+.office-word-table { margin: 1.1em 0; max-width: 100%; overflow-x: auto; overscroll-behavior-inline: contain; }
+.office-word table { border-collapse: collapse; table-layout: fixed; width: 100%; font-size: .9375rem; line-height: 1.5; }
+.office-word :is(td,th) { padding: .55em .7em; border: 1px solid #c4cfdd; text-align: start; vertical-align: top; }
+.office-word th { background: #e8eff7; }
+@media (max-width: 640px) {
+  .office-word { padding: 22px 16px 40px; }
+  .office-word :is(td,th) { padding: .5em; }
+}

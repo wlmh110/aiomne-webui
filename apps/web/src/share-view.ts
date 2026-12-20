@@ -1,0 +1,319 @@
+import './share-view.css';
+import type { GuestClient, GuestPage, GuestStatus } from './link-client.js';
+import { icon } from './icons.js';
+import { renderMarkdownUncached } from './md.js';
+
+type Message = GuestPage['messages'][number];
+const formatting = new Set('P BR H1 H2 H3 H4 H5 H6 STRONG EM DEL UL OL LI BLOCKQUOTE HR SPAN DIV PRE CODE TABLE THEAD TBODY TR TH TD'.split(' '));
+const timestamp = new Intl.DateTimeFormat('zh-CN', {
+  month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+
+// Parse in an inert template. A guest can read formatted replies but never
+// receives a clickable link, an attachment control or a live HTML preview.
+function reply(text: string): DocumentFragment {
+  const template = document.createElement('template');
+  template.innerHTML = renderMarkdownUncached(text, text.length);
+  for (const el of template.content.querySelectorAll('*')) {
+    if (el.hasAttribute('data-html-preview')) el.remove();
+    else if (el.hasAttribute('data-resource')) el.replaceWith(`〔附件 · ${el.querySelector('.md-resource-label')?.textContent ?? '文件'}〕`);
+    else if (!formatting.has(el.tagName)) el.replaceWith(el.textContent ?? '');
+    else for (const name of el.getAttributeNames()) {
+      if (name !== 'class' || !/^md-[a-z-]+$/.test(el.className)) el.removeAttribute(name);
+    }
+  }
+  return template.content;
+}
+
+function messageRow(message: Message): HTMLElement {
+  const user = message.role === 'user';
+  const row = document.createElement('article');
+  row.className = user ? 'chat-entry from-me' : 'chat-entry';
+  const meta = document.createElement('div');
+  meta.className = 'chat-meta';
+  const name = document.createElement('strong');
+  name.textContent = user ? '用户' : '助手';
+  meta.append(name);
+  if (message.ts && Number.isFinite(new Date(message.ts).getTime())) meta.append(timestamp.format(message.ts));
+  const body = document.createElement('div');
+  // A single tool-free reply can occupy an entire 512 KiB page. Keep very
+  // long replies readable without expanding them into thousands of nodes.
+  const plain = user || message.text.length > 32_768;
+  body.className = plain ? 'chat-content shared-plain' : 'chat-content ev-md';
+  if (plain) body.textContent = message.text;
+  else body.append(reply(message.text));
+  row.append(meta, body);
+  return row;
+}
+
+/** A guest owns a separate, ephemeral view with no access to the paired UI. */
+export function mountShareView(root: HTMLElement, client: GuestClient): () => void {
+  const view = document.createElement('div');
+  view.className = 'shared-view';
+  view.innerHTML = `
+    <div class="shared-head"><div class="shared-width">
+      <div class="shared-meta">
+        <span>AIOmne · 共享会话</span>
+        <span class="shared-mode" aria-live="polite"></span>
+        <time>${icon('clock', 14)}<span></span></time>
+      </div>
+      <h1></h1>
+    </div></div>
+    <div class="shared-body">
+      <div class="shared-feed" role="region" aria-label="会话内容" tabindex="0">
+        <div class="shared-width">
+          <div class="shared-top">
+            <button type="button" class="shared-older" hidden>加载较早的消息</button>
+            <div class="shared-empty"></div>
+          </div>
+          <div class="shared-rows"></div>
+        </div>
+      </div>
+      <button type="button" class="shared-bottom" aria-label="回到最新消息" hidden>${icon('down', 19)}</button>
+    </div>
+    <div class="shared-foot"><div class="shared-width">
+      <div class="shared-status">
+        <span role="status"></span>
+        <button type="button" class="shared-retry" hidden>重试</button>
+      </div>
+      <form class="shared-form" hidden autocomplete="off">
+        <textarea rows="1" maxlength="16384" placeholder="发送到此会话" aria-label="消息"></textarea>
+        <button class="shared-send" type="submit" aria-label="发送" disabled>${icon('send', 20)}</button>
+      </form>
+    </div></div>`;
+  root.replaceChildren(view);
+  const find = <T extends HTMLElement = HTMLElement>(selector: string) => view.querySelector<T>(selector)!;
+  const title = find('h1'), permission = find('.shared-mode'), clock = find<HTMLTimeElement>('time');
+  const feed = find('.shared-feed'), rows = find('.shared-rows'), empty = find('.shared-empty');
+  const older = find<HTMLButtonElement>('.shared-older'), bottom = find('.shared-bottom');
+  const bar = find('.shared-status'), notice = find('[role="status"]'), retry = find<HTMLButtonElement>('.shared-retry');
+  const form = find('form'), draft = find<HTMLTextAreaElement>('textarea'), submit = find<HTMLButtonElement>('.shared-send');
+  const seen = new Map<string, { message: Message; node: HTMLElement }>();
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  let status = { ...client.status };
+  let poll = 0, expiry = 0, before: number | undefined;
+  let loaded = false, reading = false, running = false, canSend = false, sending = false;
+  let readFailed = false, sendFailed = false, follow = true, reread = false;
+  const online = () => status.state === 'online' && navigator.onLine;
+  const writable = () => status.permission === 'write' && online() && canSend && !reading && !sending && !readFailed;
+
+  function release() {
+    if (signal.aborted) return;
+    listeners.abort();
+    resize.disconnect();
+    window.clearTimeout(poll);
+    window.clearTimeout(expiry);
+    client.onStatus = () => {};
+    seen.clear();
+    rows.replaceChildren();
+    title.textContent = draft.value = '';
+    view.style.cssText = '';
+    status = { ...status, title: '' };
+    client.close();
+  }
+
+  function active(): boolean {
+    if (signal.aborted) return false;
+    if (status.state !== 'revoked' && status.state !== 'expired' && status.expiresAt > Date.now()) return true;
+    release();
+    view.classList.add('ended');
+    view.innerHTML = `<div>${icon('lock', 28)}<h1>分享已${status.state === 'revoked' ? '撤销' : '过期'}</h1>
+      <p>如需继续查看，请向分享者索取新链接。</p></div>`;
+    return false;
+  }
+
+  function countdown() {
+    window.clearTimeout(expiry);
+    if (!active()) return;
+    const left = Math.max(1, status.expiresAt - Date.now());
+    const seconds = Math.ceil(left / 1000);
+    clock.classList.toggle('soon', seconds <= 60);
+    clock.querySelector('span')!.textContent = seconds <= 60 ? `剩余 ${seconds} 秒`
+      : seconds <= 3600 ? `剩余 ${Math.ceil(seconds / 60)} 分钟` : `${timestamp.format(status.expiresAt)} 到期`;
+    expiry = window.setTimeout(countdown, Math.min(left, seconds <= 60 ? 1000 : 15000));
+  }
+
+  function refreshControls() {
+    const write = status.permission === 'write';
+    form.hidden = !write;
+    draft.disabled = !write || sending;
+    submit.disabled = !writable() || !draft.value.trim();
+    older.hidden = !before;
+    older.disabled = !online() || reading || sending;
+    empty.hidden = !!seen.size;
+    empty.textContent = loaded ? '暂无消息' : !online() ? '正在等待连接…' : readFailed ? '无法加载会话' : '正在加载会话…';
+    retry.hidden = !online() || !readFailed;
+    retry.disabled = reading;
+    bar.classList.toggle('issue', !online() || readFailed || sendFailed);
+    const text = !online() ? '连接已断开，正在重连…'
+      : readFailed ? '暂时无法更新会话，将自动重试'
+      : sending ? '正在发送…'
+      : sendFailed ? '未确认发送成功，请核对最新消息后再重试'
+      : running ? '助手正在处理…'
+      : !write ? '只读分享，仅显示用户和助手的消息'
+      : !loaded ? '' : !canSend ? '当前会话暂时无法发送消息' : '发送的消息会写入原会话';
+    if (notice.textContent !== text) notice.textContent = text;
+  }
+
+  function latest() {
+    follow = true;
+    feed.scrollTop = feed.scrollHeight;
+    bottom.hidden = true;
+  }
+
+  function updatePage(page: GuestPage, history: boolean) {
+    const anchor = history ? rows.firstElementChild : null;
+    const top = anchor?.getBoundingClientRect().top ?? 0;
+    const additions = document.createDocumentFragment();
+    page.messages.forEach((message, index) => {
+      if (!['user', 'assistant'].includes(message.role) || typeof message.text !== 'string') return;
+      const key = message.key ?? `offset-${(page.before ?? 0) + index}`;
+      const prior = seen.get(key);
+      if (prior && prior.message.role === message.role && prior.message.text === message.text && prior.message.ts === message.ts) return;
+      const node = messageRow(message);
+      if (prior) prior.node.replaceWith(node);
+      else additions.append(node);
+      seen.set(key, { message, node });
+    });
+    if (history) rows.prepend(additions);
+    else rows.append(additions);
+    if (!loaded || history) before = page.before;
+    loaded = true;
+    running = page.running;
+    canSend = page.canSend;
+    readFailed = false;
+    refreshControls();
+    if (anchor) feed.scrollTop += anchor.getBoundingClientRect().top - top;
+    else if (follow) latest();
+  }
+
+  function schedule() {
+    window.clearTimeout(poll);
+    if (!signal.aborted && !document.hidden && online()) {
+      poll = window.setTimeout(() => void read(), running ? 3000 : 8000);
+    }
+  }
+
+  async function read(history = false) {
+    if (!active() || !online() || document.hidden || reading || sending) return;
+    window.clearTimeout(poll);
+    reading = true;
+    refreshControls();
+    try {
+      const page = await client.read(history ? before : undefined);
+      if (active() && online() && !reread) updatePage(page, history);
+    } catch {
+      if (active()) {
+        if (history) older.textContent = '读取失败，点击重试';
+        else readFailed = true;
+      }
+    } finally {
+      reading = false;
+      if (active()) {
+        refreshControls();
+        if (reread) {
+          reread = false;
+          void read();
+        } else schedule();
+      }
+    }
+  }
+
+  async function send() {
+    if (!active() || !writable() || !draft.value.trim()) return;
+    window.clearTimeout(poll);
+    sending = true;
+    refreshControls();
+    try {
+      await client.send(draft.value);
+      if (!active()) return;
+      draft.value = '';
+      draft.style.height = '';
+      sendFailed = canSend = false;
+      latest();
+    } catch {
+      if (active() && status.permission === 'write') sendFailed = true;
+    } finally {
+      sending = false;
+      if (active()) {
+        refreshControls();
+        void read();
+      }
+    }
+  }
+
+  function resume() {
+    window.clearTimeout(poll);
+    if (!active()) return;
+    if (!online()) canSend = false;
+    if (reading) reread = true;
+    refreshControls();
+    void read();
+  }
+
+  function change(next: GuestStatus) {
+    const refresh = status.state !== next.state || status.permission !== next.permission;
+    status = { ...next };
+    if (!active()) return;
+    title.textContent = status.title || '共享会话';
+    const write = status.permission === 'write';
+    permission.innerHTML = write ? `${icon('edit', 14)} 可读写` : `${icon('lock', 14)} 只读`;
+    if (!write) {
+      draft.value = '';
+      draft.style.height = '';
+      sendFailed = false;
+    }
+    clock.dateTime = new Date(status.expiresAt).toISOString();
+    clock.title = `${timestamp.format(status.expiresAt)} 到期`;
+    countdown();
+    if (refresh || (!loaded && !reading)) resume();
+    else refreshControls();
+  }
+
+  const resize = new ResizeObserver(() => { if (follow) latest(); });
+  resize.observe(feed);
+  // Safari can shrink only the visual viewport for its keyboard. Do not
+  // resize the chat during pinch zoom or force the reader back to the end.
+  const viewport = window.visualViewport;
+  if (viewport) {
+    const fitKeyboard = () => {
+      const keyboard = viewport.scale === 1 && viewport.height + 80 < document.documentElement.clientHeight;
+      view.style.height = keyboard ? `${viewport.height}px` : '';
+      view.style.transform = keyboard ? `translateY(${viewport.offsetTop}px)` : '';
+    };
+    viewport.addEventListener('resize', fitKeyboard, { signal });
+    viewport.addEventListener('scroll', fitKeyboard, { signal });
+    fitKeyboard();
+  }
+  feed.addEventListener('scroll', () => {
+    const gap = feed.scrollHeight - feed.clientHeight - feed.scrollTop;
+    follow = gap < 32;
+    bottom.hidden = gap < 120;
+  }, { signal });
+  bottom.addEventListener('click', latest, { signal });
+  older.addEventListener('click', () => {
+    older.textContent = '加载较早的消息';
+    void read(true);
+  }, { signal });
+  retry.addEventListener('click', resume, { signal });
+  form.addEventListener('submit', event => { event.preventDefault(); void send(); }, { signal });
+  draft.addEventListener('input', () => {
+    draft.style.height = 'auto';
+    draft.style.height = `${draft.scrollHeight}px`;
+    refreshControls();
+  }, { signal });
+  draft.addEventListener('keydown', event => {
+    if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+      event.preventDefault();
+      void send();
+    }
+  }, { signal });
+  document.addEventListener('visibilitychange', resume, { signal });
+  window.addEventListener('pageshow', event => { if (event.persisted) resume(); }, { signal });
+  window.addEventListener('online', resume, { signal });
+  window.addEventListener('offline', resume, { signal });
+  client.onStatus = change;
+  change(status);
+  return () => { release(); view.remove(); };
+}
