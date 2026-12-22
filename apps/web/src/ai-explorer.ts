@@ -900,6 +900,7 @@ export class AiExplorer {
    * session (`#ai-pane[data-mobile-view]`). Desktop ignores it.
    */
   private mobileDetail = false;
+  private listScrollTop = 0;
   private listPending = false;
   private partialIndex = false;
   private listPainted = '';
@@ -939,7 +940,16 @@ export class AiExplorer {
 
   /* ------------------------------------------------------------ lifecycle */
 
-  reset(): void {
+  reset({ keepMergedList = false } = {}): void {
+    const previous = this.st;
+    const merged = keepMergedList && previous.allMachines;
+    // The filter may have just changed while the single-machine read is
+    // still in flight. Never carry untagged rows to another machine.
+    const reuseRows = merged && previous.listLoaded && previous.sessions.every(row => row.machineId);
+    if (!reuseRows) this.listScrollTop = 0;
+    else if (!this.mobileDetail || !window.matchMedia?.('(max-width: 900px)').matches) {
+      this.listScrollTop = document.getElementById('ai-list')?.scrollTop ?? 0;
+    }
     this.pausedForSearch = false;
     this.closedTurns.clear();
     this.desktopAttempt = undefined;
@@ -952,13 +962,24 @@ export class AiExplorer {
     this.detachWatch();
     this.clearTimers();
     this.mobileDetail = false;
-    this.partialIndex = false;
+    this.partialIndex = reuseRows && this.partialIndex;
     this.recentPages.clear();
     this.openingPages.clear();
     this.sessionRead = undefined;
     this.listPending = false;
-    const { listToken, loadToken } = this.st;
+    const { listToken, loadToken } = previous;
     this.st = { ...freshState(), listToken: listToken + 1, loadToken: loadToken + 1 };
+    if (merged) {
+      // Only the merged index and browsing preferences belong to the list.
+      // Capabilities, drafts, approvals and history belong to the old target.
+      const { group, query, providerFilter, onlyListed, archivedOnly, unreadOnly, showSubagents,
+        collapsedGroups, listWindow, sessions, total } = previous;
+      Object.assign(this.st, {
+        allMachines: true, group, query, providerFilter, onlyListed, archivedOnly, unreadOnly, showSubagents,
+        collapsedGroups: new Set(collapsedGroups), listWindow,
+        ...(reuseRows ? { sessions, total, listLoaded: true } : {}),
+      });
+    }
   }
 
   /** Stop the live subscription before the shell tears the pane DOM down. */
@@ -993,15 +1014,19 @@ export class AiExplorer {
 
   /** Phone layout: switch between the session list and the open session. */
   private setMobileDetail(on: boolean): void {
+    const mobile = window.matchMedia?.('(max-width: 900px)').matches;
+    const list = mobile && this.mobileDetail !== on ? document.getElementById('ai-list') : null;
+    if (on && list) this.listScrollTop = list.scrollTop;
     if (!on && this.isReadingDetail()) this.markSeen(this.st.detail?.summary);
     if (!on) this.settingsEditor?.close();
     if (!on) this.queueEditor?.close();
     if (!on) this.voice.cancel();
     if (!on) this.timelineScroll.capture();
     this.mobileDetail = on;
-    if (!on && window.matchMedia?.('(max-width: 900px)').matches) this.detachWatch();
+    if (!on && mobile) this.detachWatch();
     const pane = document.getElementById('ai-pane');
     if (pane) pane.dataset.mobileView = on ? 'detail' : 'list';
+    if (!on && list) list.scrollTop = this.listScrollTop;
     if (on) {
       document.getElementById('ai-detail')?.classList.remove('side-open');
       this.timelineScroll.restore();
@@ -1593,6 +1618,7 @@ export class AiExplorer {
     }
     const list = document.getElementById('ai-list');
     if (list) {
+      if (this.st.allMachines && this.listScrollTop) list.scrollTop = this.listScrollTop;
       list.onclick = (e) => {
         const edit = (e.target as HTMLElement).closest<HTMLElement>('button[data-rename]');
         if (edit) {
@@ -1651,7 +1677,11 @@ export class AiExplorer {
 
     this.bindDetail();
 
-    if (!this.st.listLoaded && !this.st.listLoading) void this.loadSessions(false);
+    // A restored list can render immediately, but controls must use the
+    // newly selected machine's capabilities, even before the next poll.
+    if (!this.st.listLoading && (!this.st.listLoaded || (this.st.allMachines && !this.st.providersLoaded))) {
+      void this.loadSessions(true);
+    }
     if (projectSession) {
       this.st.view = 'conversation';
       this.st.kinds = new Set();

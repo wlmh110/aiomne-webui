@@ -1105,7 +1105,9 @@ function resetHostState(): void {
   svc = freshServices();
   term = freshTerminal();
   files = freshFiles();
-  aiExplorer.reset();
+  // Following a row in the merged list changes the command target only.
+  // Logout and navigation from other sections still discard the entire list.
+  aiExplorer.reset({ keepMergedList: state.connected && state.section === 'ai' });
 }
 
 function render(): void {
