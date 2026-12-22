@@ -511,9 +511,19 @@ interface JobNode {
   durationMs?: number;
 }
 
+// Every adapter advertises read/watch, even on a machine without its client.
+function hasClient(p: AiProviderDescriptor): boolean {
+  return p.status === 'available' || (p.count ?? 0) > 0 || p.capabilities.create || p.capabilities.send;
+}
+
+// Only IDs cross machine boundaries. A missing probe is distinct from no clients.
+type PeerClients = Map<string, string[] | undefined>;
+type SessionIndex = AiSessionsData & { peerClients?: PeerClients };
+
 interface ExplorerState {
   /* providers / list */
   providers: AiProviderDescriptor[];
+  peerClients?: PeerClients;
   providersLoaded: boolean;
   providersError: string;
   providerFilter: string | null;
@@ -1482,14 +1492,25 @@ export class AiExplorer {
       machineSel.value = this.st.allMachines ? '*' : (this.host.selectedAgentId() ?? '');
       machineSel.onchange = () => {
         const id = machineSel.value;
+        // A page (and any server-side filter on it) belongs to its old scope.
+        this.invalidateListRequest();
+        this.partialIndex = false;
         if (id === '*') {
           this.st.allMachines = true;
           void this.loadSessions(true);
           return;
         }
         this.st.allMachines = false;
+        this.st.peerClients = undefined;
         if (id && id !== this.host.selectedAgentId()) this.host.selectAgent(id);
-        else void this.loadSessions(true);
+        else {
+          // Returning from the merged view to the current target does not remount the pane.
+          this.st.sessions = this.st.sessions.filter(row => !row.machineId || row.machineId === id);
+          this.clearMissingProviderFilter();
+          this.paintChips();
+          this.paintList();
+          void this.loadSessions(true);
+        }
       };
     }
     const form = document.getElementById('ai-list-form') as HTMLFormElement | null;
@@ -1844,10 +1865,11 @@ export class AiExplorer {
     const scope = this.st;
     try {
       const res = await this.host.call<{ providers: AiProviderDescriptor[] }>('ai.providers', {}, 30_000);
-      if (scope !== this.st) return;
+      if (scope !== this.st || (!force && scope.providersLoaded)) return;
       this.st.providers = Array.isArray(res?.providers) ? res.providers : [];
       this.st.providersLoaded = true;
       this.st.providersError = '';
+      if (!scope.listLoading && this.clearMissingProviderFilter()) this.refilter();
     } catch (e) {
       if (scope !== this.st) return;
       this.st.providersError = errorText(e);
@@ -1862,35 +1884,60 @@ export class AiExplorer {
     }
   }
 
+  private listClients(): Set<string> {
+    const ids = new Set(this.st.providers.filter(hasClient).map(p => p.id));
+    if (this.st.allMachines && this.st.peerClients) {
+      for (const clients of this.st.peerClients.values()) {
+        for (const id of clients ?? []) ids.add(id);
+      }
+    }
+    // History can arrive before the control probe, or come from a read-only client.
+    for (const row of this.st.sessions) ids.add(row.provider);
+    return ids;
+  }
+
+  private clientsReady(): boolean {
+    if (!this.st.providersLoaded) return false;
+    if (!this.st.allMachines || !this.host.callAgent) return true;
+    return !!this.st.peerClients && ![...this.st.peerClients.values()].includes(undefined);
+  }
+
+  private clearMissingProviderFilter(): boolean {
+    const id = this.st.providerFilter;
+    if (!id || !this.clientsReady() || this.listClients().has(id)) return false;
+    this.st.providerFilter = null;
+    this.st.listWindow = LIST_WINDOW;
+    return true;
+  }
+
+  private providerTitle(p: AiProviderDescriptor): string {
+    const caps = (['read', 'watch', 'send', 'queue', 'steer', 'interrupt', 'approve'] as const)
+      .filter(key => p.capabilities[key]);
+    return `${p.label} (${p.kind}) — ${p.status}${p.error ? `: ${p.error}` : ''}\ncapabilities: ${
+      caps.join(', ') || 'none'
+    }${p.roots?.length ? `\nroots: ${p.roots.join(', ')}` : ''}`;
+  }
+
   private providerChipsHtml(): string {
     const parts: string[] = [];
     const allActive = this.st.providerFilter === null;
     parts.push(`<button class="ai-chip ${allActive ? 'on' : ''}" data-provider-filter="">全部</button>`);
-    for (const p of this.st.providers) {
-      const active = this.st.providerFilter === p.id;
-      const status = p.status === 'available' ? 'ok' : p.status === 'error' ? 'bad' : 'warn';
-      const caps = p.capabilities;
-      const capBits = [
-        caps.read ? 'read' : '',
-        caps.watch ? 'watch' : '',
-        caps.send ? 'send' : '',
-        caps.queue ? 'queue' : '',
-        caps.steer ? 'steer' : '',
-        caps.interrupt ? 'interrupt' : '',
-        caps.approve ? 'approve' : '',
-      ].filter(Boolean);
-      const title = `${p.label} (${p.kind}) — ${p.status}${p.error ? `: ${p.error}` : ''}\ncapabilities: ${
-        capBits.join(', ') || 'none'
-      }${p.roots?.length ? `\nroots: ${p.roots.join(', ')}` : ''}`;
+    const ids = this.listClients();
+    for (const id of ids) {
+      const active = this.st.providerFilter === id;
+      // A merged label must not report the selected machine's status for other machines.
+      const p = this.st.allMachines ? undefined : this.st.providers.find(p => p.id === id);
+      const status = !p || p.status === 'available' ? 'ok' : p.status === 'error' ? 'bad' : 'warn';
+      const title = p ? this.providerTitle(p) : clientName(id);
       parts.push(
-        `<button class="ai-chip prov p-${esc(providerKind(p.id))} ${active ? 'on' : ''}" data-provider-filter="${esc(
-          p.id,
+        `<button class="ai-chip prov p-${esc(providerKind(id))} ${active ? 'on' : ''}" data-provider-filter="${esc(
+          id,
         )}" title="${esc(title)}">${status === 'ok' ? '' : `<span class="dot ${status}"></span>`}${
-          esc(clientName(p.id))
+          esc(clientName(id))
         }</button>`,
       );
     }
-    if (!this.st.providers.length && this.st.providersLoaded) {
+    if (!ids.size && this.clientsReady()) {
       parts.push('<span class="muted tiny">未发现 AI 客户端</span>');
     }
     return parts.join('');
@@ -1954,7 +2001,7 @@ export class AiExplorer {
     try {
       // A hung/unroutable op must never leave the list spinning forever: the
       // deadline turns it into a visible, retryable error state instead.
-      const res =
+      const res: SessionIndex =
         this.st.allMachines && this.host.callAgent
           ? await this.loadAllMachines(args)
           : await this.withDeadline(
@@ -1965,6 +2012,7 @@ export class AiExplorer {
               'ai.sessions',
             );
       if (token !== this.st.listToken) return;
+      this.st.peerClients = res?.peerClients;
       this.st.sessions = Array.isArray(res?.sessions) ? res.sessions : [];
       // Read the receipt with its own turn, before a fresher detail snapshot
       // can replace that turn on the selected row.
@@ -1984,7 +2032,8 @@ export class AiExplorer {
       }
       this.st.total = Number.isFinite(res?.total) ? Number(res.total) : this.st.sessions.length;
       if (Array.isArray(res?.providers) && res.providers.length) this.st.providers = res.providers;
-      this.st.providersLoaded = this.st.providers.length > 0;
+      this.st.providersLoaded ||= this.st.providers.length > 0;
+      if (this.clearMissingProviderFilter() && args.provider) this.listPending = true;
       if (this.st.providersLoaded) this.attachWatchIfLive();
       if (this.st.providersLoaded) this.syncNewProvider();
       this.st.listLoaded = true;
@@ -2028,7 +2077,7 @@ export class AiExplorer {
     }
   }
 
-  private async loadAllMachines(args: Record<string, unknown>): Promise<AiSessionsData> {
+  private async loadAllMachines(args: Record<string, unknown>): Promise<SessionIndex> {
     const callAgent = this.host.callAgent;
     if (!callAgent) return this.host.call<AiSessionsData>('ai.sessions', args, 180_000);
     const peers = this.host.peers();
@@ -2039,7 +2088,7 @@ export class AiExplorer {
           const sessions = (data?.sessions ?? []).map((session) => ({ ...session, machine: peer.name, machineId: peer.id }));
           return { machineId: peer.id, sessions, total: data?.total ?? sessions.length, providers: data?.providers };
         } catch {
-          return { sessions: [], total: 0 };
+          return { machineId: peer.id, sessions: [], total: 0 };
         }
       }),
     );
@@ -2048,7 +2097,15 @@ export class AiExplorer {
     // Controls target the selected host. Its deferred probe may complete on a later poll.
     const selected = this.host.selectedAgentId?.();
     const providers = results.find(page => page.machineId === selected)?.providers;
-    return { sessions, providers: providers?.length ? providers : this.st.providers, total: results.reduce((sum, page) => sum + page.total, 0) };
+    const peerClients: PeerClients = new Map();
+    for (const page of results) {
+      if (page.machineId === selected) continue;
+      peerClients.set(page.machineId, page.providers?.length
+        ? page.providers.filter(hasClient).map(p => p.id)
+        : this.st.peerClients?.get(page.machineId));
+    }
+    return { sessions, providers: providers?.length ? providers : this.st.providers, peerClients,
+      total: results.reduce((sum, page) => sum + page.total, 0) };
   }
 
   /** Re-render the "loading sessions… Ns" label while a list load is in flight. */

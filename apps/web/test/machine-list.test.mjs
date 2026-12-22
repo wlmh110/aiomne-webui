@@ -7,7 +7,7 @@ const peers = [{ id: 'a', name: 'Windows' }, { id: 'b', name: 'Mac' }];
 const row = { provider: 'codex', id: 'same-id', title: 'example', cwd: '/project', status: 'idle' };
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(phone) {
+function fixture(phone, listPage) {
   let target = 'a', nodes;
   const reads = [], calls = [];
   globalThis.document = { getElementById: key => nodes[key] ?? null, querySelector: () => null };
@@ -15,10 +15,10 @@ function fixture(phone) {
     matchMedia: () => ({ matches: phone }), setTimeout: () => 1, clearTimeout() {},
     setInterval: () => 2, clearInterval() {},
   };
-  const page = id => ({
+  const page = listPage ?? (id => ({
     sessions: [{ ...row, updatedAt: id === 'a' ? 10 : 20 }], total: 1,
     providers: [{ id: 'codex', label: id, capabilities: { send: id === 'a' } }],
-  });
+  }));
   const host = {
     peers: () => peers, selectedAgentId: () => target, agent: () => peers.find(p => p.id === target),
     machineName: () => target, canWrite: () => true, hasCap: () => true, route() {}, toast() {},
@@ -30,14 +30,14 @@ function fixture(phone) {
       explorer.reset({ keepMergedList: true });
       mount();
     },
-    async callAgent(id, op) {
+    async callAgent(id, op, args) {
       assert.equal(op, 'ai.sessions');
       reads.push(id);
-      return page(id);
+      return page(id, args);
     },
-    async call(op) {
+    async call(op, args) {
       calls.push([target, op]);
-      if (op === 'ai.sessions') return page(target);
+      if (op === 'ai.sessions') return page(target, args);
       if (op === 'ai.providers') return { providers: page(target).providers };
       assert.equal(op, 'ai.session');
       return { summary: { ...row, title: target }, events: [], queue: [], total: 0, offset: 0, hasMore: false };
@@ -46,7 +46,7 @@ function fixture(phone) {
   const explorer = new AiExplorer(host);
   function mount() {
     nodes = {
-      'ai-machine-filter': {}, 'ai-group': {}, 'ai-list': { scrollTop: 0 },
+      'ai-machine-filter': {}, 'ai-group': {}, 'ai-list': { scrollTop: 0 }, 'ai-prov-chips': {},
       'ai-pane': { dataset: {} }, 'ai-back': { classList: { remove() {} }, setAttribute() {} },
     };
     explorer.wire();
@@ -63,6 +63,90 @@ function fixture(phone) {
   }
   return { explorer, host, calls, reads, change, click, node };
 }
+
+const chipIds = explorer => [...explorer.providerChipsHtml().matchAll(/data-provider-filter="([^"]+)"/g)]
+  .map(match => match[1]).sort();
+
+function provider(id, count, writable = false) {
+  return {
+    id, label: id, kind: 'local-file', count, status: count ? 'available' : 'unavailable',
+    capabilities: { read: true, watch: true, create: writable, send: writable },
+  };
+}
+
+for (const partial of [false, true]) {
+  test('provider filters follow machine scope with a ' + (partial ? 'truncated' : 'complete') + ' index', async () => {
+    const { explorer, change, node } = fixture(true, (id, args = {}) => {
+      const windows = id === 'a';
+      // Windows has read-only Claude history and a fresh DSH install without transcripts.
+      const providers = [provider('codex', 1, windows), provider('claude', windows ? 1 : 0), provider('dsh', 0, windows)];
+      const sessions = providers.filter(p => p.count && (!args.provider || args.provider === p.id))
+        .map(p => ({ ...row, provider: p.id }));
+      return { providers, sessions, total: partial && windows && !args.provider ? 2300 : sessions.length };
+    });
+    await flush();
+    change('ai-machine-filter', 'b');
+    await flush();
+    assert.deepEqual(chipIds(explorer), ['codex']);
+    change('ai-machine-filter', '*');
+    await flush();
+    assert.deepEqual(chipIds(explorer), ['claude', 'codex', 'dsh']);
+    assert.equal(explorer.providerCaps('codex').send, false);
+    assert.equal(explorer.canCreateSession(), false, 'Windows must not grant write access on Mac');
+    node('ai-prov-chips').onclick({ target: { closest: () => ({ dataset: { providerFilter: 'claude' } }) } });
+    await flush();
+    assert.deepEqual(explorer.visibleSessions().map(s => s.provider), ['claude']);
+    change('ai-machine-filter', 'b');
+    await flush();
+    assert.deepEqual(chipIds(explorer), ['codex']);
+    assert.equal(explorer.st.providerFilter, null);
+    assert.deepEqual(explorer.visibleSessions().map(s => s.provider), ['codex']);
+  });
+}
+
+test('registered adapters without transcripts or a CLI leave no provider chips', async () => {
+  const { explorer } = fixture(true, () => ({
+    sessions: [], total: 0, providers: ['codex', 'claude', 'dsh'].map(id => provider(id, 0)),
+  }));
+  await flush();
+  assert.deepEqual(chipIds(explorer), []);
+  assert.match(explorer.providerChipsHtml(), /未发现 AI 客户端/);
+});
+
+test('a deferred probe preserves history and waits to clear an absent filter', async () => {
+  const pending = Promise.withResolvers();
+  const { explorer, host } = fixture(true, () => ({ sessions: [row], total: 1, providers: [] }));
+  host.call = async op => {
+    assert.equal(op, 'ai.providers');
+    return pending.promise;
+  };
+  explorer.st.providerFilter = 'dsh';
+  await flush();
+  assert.deepEqual(chipIds(explorer), ['codex']);
+  assert.equal(explorer.st.providerFilter, 'dsh');
+  pending.resolve({ providers: [provider('codex', 0), provider('dsh', 0),
+    { ...provider('claude', 0), status: 'available' }] });
+  await flush();
+  assert.deepEqual(chipIds(explorer), ['claude', 'codex']);
+  assert.equal(explorer.st.providerFilter, null);
+  assert.deepEqual(explorer.visibleSessions(), [row]);
+});
+
+test('a late merged response cannot restore remote chips after returning to the same Mac', async () => {
+  const { explorer, host, change } = fixture(true);
+  await flush();
+  change('ai-machine-filter', 'b');
+  await flush();
+  const pending = Promise.withResolvers();
+  host.callAgent = () => pending.promise;
+  change('ai-machine-filter', '*');
+  change('ai-machine-filter', 'b');
+  await flush();
+  pending.resolve({ sessions: [], providers: [provider('dsh', 1, true)] });
+  await flush();
+  assert.deepEqual(chipIds(explorer), ['codex']);
+  assert.equal(explorer.canCreateSession(), false);
+});
 
 for (const phone of [true, false]) {
   test('merged time list survives opening either computer on ' + (phone ? 'mobile' : 'desktop'), async () => {
