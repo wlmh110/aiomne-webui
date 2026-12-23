@@ -9,7 +9,7 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 
 function fixture(phone, listPage) {
   let target = 'a', nodes;
-  const reads = [], calls = [];
+  const reads = [], calls = [], routes = [];
   globalThis.document = { getElementById: key => nodes[key] ?? null, querySelector: () => null };
   globalThis.window = {
     matchMedia: () => ({ matches: phone }), setTimeout: () => 1, clearTimeout() {},
@@ -21,7 +21,9 @@ function fixture(phone, listPage) {
   }));
   const host = {
     peers: () => peers, selectedAgentId: () => target, agent: () => peers.find(p => p.id === target),
-    machineName: () => target, canWrite: () => true, hasCap: () => true, route() {}, toast() {},
+    machineName: () => target, canWrite: () => true, hasCap: () => true, toast() {},
+    route(provider, id) { routes.push([target, provider, id]); },
+    routeList() { routes.push('list'); },
     reportError(_, error) { throw error; },
     selectAgent(id) {
       // The shell changes the operation target and synchronously remounts the pane.
@@ -61,8 +63,81 @@ function fixture(phone, listPage) {
     const button = { dataset: { machineId, sessProvider: row.provider, sessId: row.id } };
     node('ai-list').onclick({ target: { closest: key => key === '[data-sess-provider]' ? button : null } });
   }
-  return { explorer, host, calls, reads, change, click, node };
+  return { explorer, host, calls, reads, routes, change, click, node };
 }
+
+test('phone back, machine selection and new chat clear the route, reopening the same chat restores it', async () => {
+  const { explorer, routes, calls, change, click, node } = fixture(true);
+  await flush();
+  const chat = ['a', row.provider, row.id];
+  click('a');
+  await flush();
+  node('ai-back').onclick();
+  click('a');
+  assert.deepEqual(routes, [chat, 'list', chat]);
+  assert.equal(calls.filter(([, op]) => op === 'ai.session').length, 1);
+  node('ai-back').onclick();
+  explorer.openApprovalSession(row.id);
+  assert.deepEqual(routes.slice(-2), ['list', chat]);
+  await flush();
+  change('ai-machine-filter', '*');
+  await flush();
+  change('ai-machine-filter', 'b');
+  await flush();
+  assert.deepEqual(routes.slice(-2), ['list', 'list']);
+  click('b');
+  await flush();
+  explorer.openNewSession();
+  assert.deepEqual(routes.slice(-2), [['b', row.provider, row.id], 'list']);
+});
+
+test('a hidden phone read can resume on reconnect without rewriting the list URL', async () => {
+  const { explorer, host, routes, click, node } = fixture(true);
+  await flush();
+  const first = Promise.withResolvers();
+  const call = host.call;
+  host.call = () => first.promise;
+  click('a');
+  node('ai-back').onclick();
+  explorer.deactivate('disconnect');
+  host.call = call;
+  explorer.wire();
+  explorer.selectSession(row.provider, row.id);
+  await flush();
+  first.reject(Object.assign(new Error('old socket'), { code: 'NOT_FOUND' }));
+  await flush();
+  assert.equal(explorer.st.detail.summary.id, row.id);
+  assert.equal(node('ai-pane').dataset.mobileView, 'list');
+  assert.deepEqual(routes, [['a', row.provider, row.id], 'list']);
+  explorer.selectSession(row.provider, row.id, true);
+  assert.equal(node('ai-pane').dataset.mobileView, 'detail');
+  assert.deepEqual(routes.at(-1), ['a', row.provider, row.id]);
+  await flush();
+});
+
+test('NOT_FOUND names the device once without blaming decryption, and retry can recover', async () => {
+  const { explorer, host } = fixture(true);
+  await flush();
+  host.machineName = () => 'Mac <studio>';
+  const call = host.call;
+  let attempts = 0;
+  host.call = async (op, args, timeout, progress) => {
+    attempts++;
+    progress?.('received');
+    throw Object.assign(new Error('missing transcript'), { code: 'NOT_FOUND' });
+  };
+  await explorer.openSession(row.provider, row.id);
+  const html = explorer.detailHtml();
+  assert.match(html, /Mac &lt;studio&gt;.*未找到.*所有机器/);
+  assert.doesNotMatch(html, /正在解密|中断阶段|missing transcript/);
+  assert.match(html, /id="ai-detail-retry">重新读取/);
+  await explorer.refreshSelectedStatus();
+  assert.equal(attempts, 1);
+  host.call = call;
+  await explorer.openSession(row.provider, row.id, { retry: true });
+  assert.equal(explorer.st.detailError, '');
+  assert.equal(explorer.st.detail.summary.id, row.id);
+});
 
 const chipIds = explorer => [...explorer.providerChipsHtml().matchAll(/data-provider-filter="([^"]+)"/g)]
   .map(match => match[1]).sort();

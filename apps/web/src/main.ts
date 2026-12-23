@@ -19,6 +19,7 @@ import { closeRename, renameDialog, type RenameAction } from './rename.js';
 import { ProjectBoard, type BoardHost, type ProjectCreation } from './project-board.js';
 import type { ProjectSession } from './project-index.js';
 import { supportsProjectCreation } from './project-creation.js';
+import { locateSession, parseHashRoute, sessionHash, type SessionLink } from './session-route.js';
 import { FleetClient } from '@aiomne/client';
 import type { CallProgress, Subscription } from '@aiomne/client';
 import type { FitAddon } from '@xterm/addon-fit';
@@ -199,8 +200,8 @@ const state = {
   projectOrigin: null as { provider: string; id: string } | null,
   /** Short explanation shown in the Machines section on capability fallback. */
   machinesNotice: '',
-  /** Deep link (#ai/<provider>/<id>) waiting for the explorer to mount. */
-  pendingDeepLink: null as { provider: string; id: string } | null,
+  /** While locating a bookmark, never mount the explorer on a fallback machine. */
+  pendingDeepLink: null as { link: SessionLink; message: string; choices: string[] } | null,
   tab: 'overview' as Tab,
   peersFp: '',
   agentFp: '',
@@ -301,8 +302,12 @@ const aiExplorerHost: AiExplorerHost = {
   machineName: () => currentAgent()?.name ?? '—',
   selectAgent: (id: string) => selectAgent(id),
   route: (provider, id) => {
+    if (state.section !== 'ai' || state.pendingDeepLink) return;
     if (state.projectOrigin?.provider !== provider || state.projectOrigin.id !== id) state.projectOrigin = null;
     setHashRoute('ai', provider, id);
+  },
+  routeList: () => {
+    if (state.section === 'ai' && !state.pendingDeepLink) setHashRoute('ai');
   },
   fromProject: () => Boolean(state.projectOrigin),
   returnToProject: () => switchSection('projects', true),
@@ -332,11 +337,10 @@ const codexInbox = new CodexInbox({
   list: machine => callAgentOp(machine, 'ai.codexApprovalAlerts', {}, 8000),
   render: renderReminders,
   open(machine, id) {
-    if (state.section !== 'ai' || state.agentId !== machine) {
+    if (state.section !== 'ai' || state.pendingDeepLink || state.agentId !== machine) {
       const fromBoard = state.section === 'projects';
       if (!enterProjectMachine(machine)) return;
       state.projectOrigin = fromBoard ? { provider: 'codex', id } : null;
-      state.pendingDeepLink = null;
       renderApp({ provider: 'codex', id });
     } else {
       aiExplorer.openApprovalSession(id);
@@ -372,12 +376,8 @@ function enterProjectMachine(machine: string | undefined): boolean {
     return false;
   }
   disposePane();
-  if (state.agentId !== agent.id) {
-    state.agentId = agent.id;
-    state.agentFp = agentFingerprint(agent);
-    resetHostState();
-    state.tab = availableTabs(agent)[0] ?? 'overview';
-  }
+  state.pendingDeepLink = null;
+  useAgent(agent);
   state.section = 'ai';
   return true;
 }
@@ -385,7 +385,6 @@ function enterProjectMachine(machine: string | undefined): boolean {
 function openProjectCreation(input: ProjectCreation): void {
   if (!enterProjectMachine(input.machine)) return;
   state.projectOrigin = null;
-  state.pendingDeepLink = null;
   setHashRoute('ai');
   renderApp();
   aiExplorer.openNewSession(input);
@@ -415,7 +414,7 @@ try {
 function refreshActiveView(): void {
   if (!state.connected) return;
   void codexInbox.refresh();
-  if (state.section === 'ai') aiExplorer.refreshNow();
+  if (state.section === 'ai' && !state.pendingDeepLink) aiExplorer.refreshNow();
   else void activeBoard()?.refresh();
 }
 document.addEventListener('visibilitychange', () => {
@@ -787,7 +786,7 @@ function connectWith(creds: Creds): Promise<void> {
         state.everConnected = true;
         state.peers = peers;
         state.peersFp = peersFingerprint(peers);
-        const route = parseHashRoute();
+        const route = parseHashRoute(location.hash);
         const initial = route?.section === 'machines' ? peers[0] : peers.find(hasAi) ?? peers[0];
         state.agentId = peers.find(peer => peer.id === previousAgent)?.id ?? initial?.id ?? null;
         if (previousAgent && previousAgent !== state.agentId) resetHostState();
@@ -801,10 +800,6 @@ function connectWith(creds: Creds): Promise<void> {
         } else if (a && hasAi(a)) {
           state.section = route?.section ?? 'projects';
           state.machinesNotice = '';
-          if (route?.provider && route.id && (!previousAgent || state.agentId === previousAgent) &&
-              !(previousAgent && aiExplorer.reconnectingNewTask)) {
-            state.pendingDeepLink = { provider: route.provider, id: route.id };
-          }
         } else {
           state.section = 'machines';
           state.machinesNotice = a ? fallbackSectionNotice() : '';
@@ -812,7 +807,8 @@ function connectWith(creds: Creds): Promise<void> {
         state.tab = availableTabs(a)[0] ?? 'overview';
         persistCreds(creds);
         settleOk();
-        render();
+        if (route?.session && !(previousAgent && aiExplorer.reconnectingNewTask)) openSessionLink(route.session);
+        else render();
         syncCodexInbox();
         if (route?.usage && activeBoard()) {
           setHashRoute('projects');
@@ -852,14 +848,25 @@ function handlePeers(peers: AgentInfo[]): void {
   syncCodexInbox();
 
   const a = currentAgent();
+  if (state.pendingDeepLink) {
+    const { link } = state.pendingDeepLink;
+    if (!a) useAgent(state.peers.find(hasAi) ?? state.peers[0]);
+    openSessionLink(link);
+    return;
+  }
+  const session = state.section === 'ai' ? parseHashRoute(location.hash)?.session : undefined;
+  if (session?.machineId && session.machineId === state.agentId && !hasAi(a)) {
+    // Keep an open chat bound to its owner across short Agent disconnects.
+    disposePane();
+    useAgent(state.peers.find(hasAi) ?? state.peers[0]);
+    openSessionLink(session);
+    return;
+  }
   if (!a) {
     // Selected host vanished: fall back to the first online host.
     const next = state.section === 'machines' ? state.peers[0] : state.peers.find(hasAi) ?? state.peers[0];
-    state.agentId = next?.id ?? null;
     disposePane();
-    resetHostState();
-    state.agentFp = agentFingerprint(currentAgent());
-    state.tab = availableTabs(currentAgent())[0] ?? 'overview';
+    useAgent(next);
     ensureSection();
     render();
     return;
@@ -973,6 +980,7 @@ function fallbackSectionNotice(): string {
  * short notice explains why.
  */
 function ensureSection(): void {
+  if (state.pendingDeepLink) return;
   const a = currentAgent();
   if (activeBoard() && state.peers.some(hasAi)) {
     state.machinesNotice = '';
@@ -993,36 +1001,36 @@ function ensureSection(): void {
 
 function setHashRoute(section: Section, provider?: string, id?: string): void {
   try {
-    const hash =
-      section === 'ai'
-        ? provider && id
-          ? `#ai/${encodeURIComponent(provider)}/${encodeURIComponent(id)}`
-          : '#ai'
-        : '#' + section;
+    const hash = section === 'ai' && provider && id && state.agentId
+      ? sessionHash(provider, id, state.agentId) : '#' + section;
     if (location.hash !== hash) window.history.replaceState(null, '', hash);
   } catch {
     /* routing is best effort (e.g. file:// or a sandboxed iframe) */
   }
 }
 
-function parseHashRoute(): { section: Section; provider?: string; id?: string; usage?: boolean } | null {
-  try {
-    const raw = location.hash.replace(/^#/, '').trim();
-    if (!raw) return null;
-    const parts = raw.split('/').map((p) => decodeURIComponent(p));
-    if (parts[0] === 'machines') return { section: 'machines' };
-    if (parts[0] === 'projects') return { section: 'projects' };
-    // Existing bookmarks open the dashboard disclosure.
-    if (parts[0] === 'usage') return { section: 'projects', usage: true };
-    if (parts[0] === 'ai') return { section: 'ai', provider: parts[1], id: parts[2] };
-    return null;
-  } catch {
-    return null;
-  }
+/** Call after unmounting the previous pane. No draft or control channel follows a device change. */
+function useAgent(agent: AgentInfo | undefined): void {
+  const id = agent?.id ?? null;
+  if (state.agentId === id) return;
+  state.agentId = id;
+  state.agentFp = agentFingerprint(agent);
+  resetHostState();
+  state.tab = availableTabs(agent)[0] ?? 'overview';
 }
 
 /** Preserve the mounted section's reading position and release its subscriptions. */
 function switchSection(next: Section, returnToProject = false): void {
+  if (state.pendingDeepLink) {
+    state.pendingDeepLink = null;
+    if (next === 'ai') {
+      state.projectOrigin = null;
+      aiExplorer.showList();
+      setHashRoute('ai');
+      render();
+      return;
+    }
+  }
   if (next === 'ai' && state.section === 'ai') {
     state.projectOrigin = null;
     aiExplorer.showList();
@@ -1064,12 +1072,12 @@ function switchSection(next: Section, returnToProject = false): void {
 /** Select the machine whose sessions/panels are shown (host list + machine filter). */
 function selectAgent(id: string): void {
   if (!id || id === state.agentId) return;
-  state.agentId = id;
-  state.agentFp = agentFingerprint(currentAgent());
+  const agent = state.peers.find(p => p.id === id);
+  if (!agent) return;
   disposePane();
-  resetHostState();
+  useAgent(agent);
   ensureSection();
-  state.tab = availableTabs(currentAgent())[0] ?? 'overview';
+  if (state.section === 'ai') setHashRoute('ai');
   render();
 }
 
@@ -1156,7 +1164,7 @@ function parseConnectionCode(
 }
 
 function updateLoginDestination(): void {
-  const section = parseHashRoute()?.section ?? 'projects';
+  const section = parseHashRoute(location.hash)?.section ?? 'projects';
   const label = sections.find(([id]) => id === section)![1];
   document.querySelectorAll<HTMLElement>('#login-nav [data-destination]').forEach(el => {
     el.setAttribute('aria-current', el.dataset.destination === section ? 'page' : 'false');
@@ -1295,12 +1303,13 @@ function renderApp(projectSession?: { provider: string; id: string }): void {
   codexInbox.paint();
   renderErrorBar();
   updateConnStatus();
-  if (board) {
+  if (state.pendingDeepLink) {
+    wireSessionLookup(state.pendingDeepLink.link);
+  } else if (board) {
     board.mount(document.getElementById('project-board')!);
   } else if (aiSection) {
     aiExplorer.wire(projectSession);
     paintAiOverview();
-    applyPendingDeepLink();
   } else if (a) {
     wirePane(a);
   }
@@ -1308,6 +1317,19 @@ function renderApp(projectSession?: { provider: string; id: string }): void {
 
 /** The AI workspace: compact "AI 概览" strip + the full-height session explorer. */
 function aiSectionHtml(a: AgentInfo | undefined): string {
+  if (state.pendingDeepLink) {
+    const { message, choices } = state.pendingDeepLink;
+    const buttons = choices.map(machine => {
+      const peer = state.peers.find(p => p.id === machine);
+      return `<button class="ghost primary" data-session-machine="${esc(machine)}">${esc(peer?.name || machine)}</button>`;
+    }).join('');
+    return `<div class="ai-section"><div class="ai-empty empty-state ai-reading" role="status">
+      <strong>打开会话</strong><span>${esc(message)}</span>
+      <div class="ai-reading-actions">${buttons}
+        <button class="ghost" id="session-exit">${a && hasAi(a) ? '返回列表' : '查看机器'}</button>
+        <button class="ghost" id="session-retry">重试</button>
+      </div></div></div>`;
+  }
   if (!a) {
     return `<div class="ai-section"><div class="muted pad">暂无在线机器，请检查本地 AIOmne 服务。</div></div>`;
   }
@@ -1348,12 +1370,51 @@ function paintAiOverview(): void {
   el.innerHTML = pendingApprovals ? `<span class="approval-alert">${fmtNum(pendingApprovals)} 项待审批</span>` : '';
 }
 
-/** Apply a hash deep link once the explorer pane is mounted. */
-function applyPendingDeepLink(): void {
-  const link = state.pendingDeepLink;
-  if (!link) return;
-  state.pendingDeepLink = null;
-  aiExplorer.selectSession(link.provider, link.id);
+function wireSessionLookup(link: SessionLink): void {
+  document.getElementById('session-exit')!.onclick = () => switchSection(hasAi(currentAgent()) ? 'ai' : 'machines');
+  document.getElementById('session-retry')!.onclick = () => openSessionLink(link, true);
+  document.querySelectorAll<HTMLButtonElement>('[data-session-machine]').forEach(button => {
+    button.onclick = () => openSessionLink({ ...link, machineId: button.dataset.sessionMachine }, true);
+  });
+}
+
+/** A reload, reconnect or hash navigation must choose the device before mounting its explorer. */
+function openSessionLink(link: SessionLink, reveal = false): void {
+  state.section = 'ai';
+  const agent = state.peers.find(p => p.id === link.machineId && hasAi(p));
+  if (agent) {
+    state.pendingDeepLink = null;
+    useAgent(agent);
+    setHashRoute('ai', link.provider, link.id);
+    renderApp();
+    aiExplorer.selectSession(link.provider, link.id, reveal);
+    return;
+  }
+
+  const machines = state.peers.filter(hasAi).map(p => p.id);
+  const pending = {
+    link, choices: [] as string[],
+    message: link.machineId ? '会话所属机器暂时不可用。恢复连接后会自动打开。'
+      : machines.length ? '正在查找会话所属的机器…' : '暂无在线机器。恢复连接后会自动查找。',
+  };
+  state.pendingDeepLink = pending;
+  renderApp();
+  if (link.machineId || !machines.length) return;
+  void locateSession(link, machines, (machine, args) => callAgentOp(machine, 'ai.sessions', args, 15_000))
+    .then(({ matches, incomplete }) => {
+      // Navigation, logout and peer changes all invalidate a previous lookup.
+      if (state.pendingDeepLink !== pending || !state.connected) return;
+      if (matches.length === 1 && !incomplete) {
+        openSessionLink({ ...link, machineId: matches[0] }, reveal);
+        return;
+      }
+      pending.choices = matches;
+      pending.message = matches.length > 1 ? '多台机器上有相同的会话，请选择要打开的机器。'
+        : incomplete && matches.length ? '部分机器未能完成查询。可重试，或选择已找到会话的机器。'
+        : incomplete ? '部分机器未能完成查询，请稍后重试。'
+        : '在线机器上没有找到这条会话。请确认原机器已连接，或返回列表查找。';
+      renderApp();
+    });
 }
 
 function machinePlatform(os: string): string {
@@ -2894,17 +2955,14 @@ window.addEventListener('hashchange', () => {
     updateLoginDestination();
     return;
   }
-  const route = parseHashRoute();
+  const route = parseHashRoute(location.hash);
   if (!route && location.hash) return;
   if (route?.usage) return openDashboardUsage();
   const section = route?.section ?? 'projects';
-  if (section === 'ai' && route?.provider && route.id && hasAi(currentAgent())) {
+  if (route?.session) {
+    disposePane();
     state.projectOrigin = null;
-    if (state.section === 'ai') aiExplorer.selectSession(route.provider, route.id);
-    else {
-      state.pendingDeepLink = { provider: route.provider, id: route.id };
-      switchSection('ai');
-    }
+    openSessionLink(route.session, true);
     return;
   }
   switchSection(section);

@@ -125,6 +125,8 @@ export interface AiExplorerHost {
   selectAgent(id: string): void;
   /** Reflect the open session in the URL hash (deep link, best effort). */
   route(provider: string, id: string): void;
+  /** The user left the conversation, even if it is still cached for a quick return. */
+  routeList?(): void;
   fromProject?(): boolean;
   returnToProject?(): void;
   openUsage?(): void;
@@ -148,6 +150,7 @@ const READ_RETRY_AFTER_MS = 5_000;
 interface SessionRead {
   started: number;
   ended?: number;
+  notFound?: boolean;
   phase: 'preparing' | CallProgress | 'render';
   limit?: number;
   aroundSeq?: number;
@@ -1033,7 +1036,10 @@ export class AiExplorer {
     if (!on) this.voice.cancel();
     if (!on) this.timelineScroll.capture();
     this.mobileDetail = on;
-    if (!on && mobile) this.detachWatch();
+    if (!on && mobile) {
+      this.detachWatch();
+      this.host.routeList?.();
+    }
     const pane = document.getElementById('ai-pane');
     if (pane) pane.dataset.mobileView = on ? 'detail' : 'list';
     if (!on && list) list.scrollTop = this.listScrollTop;
@@ -1195,7 +1201,7 @@ export class AiExplorer {
 
   private async refreshSelectedStatus(validateCache = false): Promise<void> {
     const sel = this.st.sel;
-    if (!sel || this.st.busyOp || this.st.detailLoading || this.statusRequest?.sel === sel) return;
+    if (!sel || this.st.busyOp || this.st.detailLoading || this.sessionRead?.notFound || this.statusRequest?.sel === sel) return;
     const request = { sel };
     const read = ++this.snapshotClock;
     this.statusRequest = request;
@@ -1492,6 +1498,7 @@ export class AiExplorer {
       machineSel.value = this.st.allMachines ? '*' : (this.host.selectedAgentId() ?? '');
       machineSel.onchange = () => {
         const id = machineSel.value;
+        this.host.routeList?.();
         // A page (and any server-side filter on it) belongs to its old scope.
         this.invalidateListRequest();
         this.partialIndex = false;
@@ -1682,7 +1689,7 @@ export class AiExplorer {
         }
         if (this.st.sel?.provider === provider && this.st.sel.id === id && !this.st.newOpen &&
             !this.st.detailError && (this.st.detail || this.st.detailLoading)) {
-          this.setMobileDetail(true);
+          this.revealSession(provider, id);
           this.attachWatchIfLive();
           return;
         }
@@ -1735,19 +1742,30 @@ export class AiExplorer {
     back.onclick = () => this.setMobileDetail(false);
   }
 
-  /** Open a session by (provider,id) — used by the shell for hash deep links. */
-  selectSession(provider: string, id: string): void {
+  private revealSession(provider: string, id: string, auto = false): void {
+    // A background retry on reconnect must not replace the phone's list URL.
+    if (!auto) this.setMobileDetail(true);
+    else if (!this.mobileDetail && window.matchMedia?.('(max-width: 900px)').matches) return;
+    try {
+      this.host.route(provider, id);
+    } catch {
+      /* routing is best effort */
+    }
+  }
+
+  /** An explicit link reveals an already selected chat. A reconnect preserves the list. */
+  selectSession(provider: string, id: string, reveal = false): void {
     if (!provider || !id || !this.host.agent() || !this.host.hasCap('ai')) return;
     // A reconnect may reapply the hash of the chat behind the creation form.
-    if (this.st.newOpen && this.st.sel?.provider === provider && this.st.sel.id === id) return;
+    if (!reveal && this.st.newOpen && this.st.sel?.provider === provider && this.st.sel.id === id) return;
     // Reconnecting the socket reapplies the URL. Keep the list visible if the
     // user went back, and never discard extra pages or a search window.
     const resume = this.st.sel?.provider === provider && this.st.sel.id === id && !this.st.newOpen;
-    if (resume && this.st.detailLoading) return;
-    if (resume && this.st.detail && !this.st.detailError) {
-      this.refreshNow();
+    if (resume && (this.st.detailLoading || (this.st.detail && !this.st.detailError))) {
+      if (reveal) this.revealSession(provider, id);
+      if (!this.st.detailLoading) this.refreshNow();
     } else {
-      void this.openSession(provider, id, { auto: resume });
+      void this.openSession(provider, id, { auto: resume && !reveal });
     }
   }
 
@@ -1755,7 +1773,7 @@ export class AiExplorer {
   openApprovalSession(id: string): void {
     if (!id || !this.host.agent() || !this.host.hasCap('ai')) return;
     if (this.st.sel?.provider === 'codex' && this.st.sel.id === id && this.st.detail && !this.st.detailError && !this.st.newOpen) {
-      this.setMobileDetail(true);
+      this.revealSession('codex', id);
       this.attachWatchIfLive();
       void this.refreshApprovals(true);
     } else {
@@ -2540,7 +2558,8 @@ export class AiExplorer {
       return `<div class="ai-empty empty-state ai-reading">
         <strong>${error ? '无法读取' : '正在读取'} ${esc(clientName(sel.provider))} 会话</strong>
         ${error ? `<div class="err-text" role="alert">${esc(error)}</div>` : ''}
-        <span id="ai-read-phase" role="status">${error ? '中断阶段 · ' : ''}${esc(READ_PHASES[read?.phase ?? 'preparing'])}</span>
+        ${error && (!read || read.notFound) ? '' :
+          `<span id="ai-read-phase" role="status">${error ? '中断阶段 · ' : ''}${esc(READ_PHASES[read?.phase ?? 'preparing'])}</span>`}
         <span id="ai-read-info">${esc(this.readInfo())}</span>
         <div class="ai-reading-actions">${back}<button class="ghost primary" id="ai-detail-retry"${hideRetry ? ' hidden' : ''}>重新读取</button></div>
       </div>`;
@@ -4289,9 +4308,7 @@ export class AiExplorer {
       if (token !== this.st.loadToken) return;
       this.st.detailLoading = false;
       if (replace) {
-        this.st.detailError = errorText(e);
-        this.host.reportError('ai.session', e);
-        this.paintDetail();
+        this.showReadError(e);
       } else {
         this.st.lastError = errorText(e);
         this.host.reportError('ai.session', e);
@@ -4381,6 +4398,7 @@ export class AiExplorer {
 
   openNewSession(fromBoard?: { cwd?: string; provider?: string }): void {
     if (this.st.newBusy) return;
+    this.host.routeList?.();
     this.settingsEditor?.close();
     this.queueEditor?.close();
     this.voice.cancel();
@@ -5056,7 +5074,7 @@ export class AiExplorer {
     this.settingsEditor?.close();
     this.queueEditor?.close();
     if (this.isReadingDetail()) this.markSeen(this.st.detail?.summary);
-    if (!opts.auto) this.setMobileDetail(true);
+    this.revealSession(provider, id, opts.auto);
     const same = this.st.sel?.provider === provider && this.st.sel.id === id;
     if (!same) {
       this.voice.cancel();
@@ -5090,12 +5108,6 @@ export class AiExplorer {
     this.st.sel = { provider, id };
     this.stopReadTimer();
     if (opts.retry) this.openingPages.delete(this.selectedKey());
-    // Keep the URL hash in sync so a session is deep-linkable (#ai/<provider>/<id>).
-    try {
-      this.host.route(provider, id);
-    } catch {
-      /* routing is best effort */
-    }
     if (!same) {
       this.closedTurns.clear();
       this.st.expandedActivity.clear();
@@ -5222,13 +5234,24 @@ export class AiExplorer {
       this.stopReadTimer();
       if (this.sessionRead) this.sessionRead.ended = Date.now();
       this.st.detailLoading = false;
+      this.showReadError(e);
+    }
+  }
+
+  private showReadError(e: unknown): void {
+    const code = (e as { code?: string } | null)?.code;
+    if (code === 'NOT_FOUND') {
+      // The agent answered. The last transport phase is not the cause of this failure.
+      if (this.sessionRead) this.sessionRead.notFound = true;
+      this.st.detailError = `在「${this.host.machineName()}」上未找到此会话。请确认原设备在线，返回列表后在「所有机器」中查找。`;
+    } else {
       const message = errorText(e);
-      this.st.detailError = (e as { code?: string })?.code === 'TIMEOUT'
+      this.st.detailError = code === 'TIMEOUT'
         ? '读取会话超时，请重新读取。'
         : message.includes('connection closed while reading AI page') ? '与电脑的连接已断开，请在重连后重新读取。' : message;
       this.host.reportError('ai.session', e);
-      this.paintDetail();
     }
+    this.paintDetail();
   }
 
   private prefillSendOptions(detail: AiSessionDetail): void {
