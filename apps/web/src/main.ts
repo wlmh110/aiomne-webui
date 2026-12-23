@@ -568,6 +568,16 @@ function canWrite(a: AgentInfo | undefined | null): boolean {
   return mode === 'edit' || mode === 'bypass';
 }
 
+function canControlMachine(a: AgentInfo | undefined | null): boolean {
+  return a?.mode === 'bypass';
+}
+
+/** A button or pending terminal input may outlive the selected machine or its access level. */
+function canControlCurrent(a: AgentInfo): boolean {
+  const current = currentAgent();
+  return state.connected && current?.id === a.id && canControlMachine(a) && canControlMachine(current);
+}
+
 function modeOf(a: AgentInfo | undefined | null): AgentMode | undefined {
   return a?.mode;
 }
@@ -577,7 +587,7 @@ function availableTabs(a: AgentInfo | undefined | null): Tab[] {
   const tabs: Tab[] = ['overview'];
   if (hasCap(a, 'proc')) tabs.push('processes');
   if (hasCap(a, 'svc')) tabs.push('services');
-  if (hasCap(a, 'pty')) tabs.push('terminal');
+  if (canControlMachine(a) && hasCap(a, 'pty')) tabs.push('terminal');
   if (hasCap(a, 'fs.read', 'fs.list')) tabs.push('files');
   return tabs;
 }
@@ -593,8 +603,8 @@ function toUiError(e: unknown): UiError {
     return {
       context: '',
       code: code || 'MODE_DENIED',
-      text: 'agent is read-only',
-      detail: `${msg} — restart the agent with --mode edit to allow write operations.`,
+      text: '操作权限不足',
+      detail: msg,
     };
   }
   if (code === 'TIMEOUT') return { context: '', code, text: 'request timed out', detail: msg };
@@ -793,6 +803,7 @@ function connectWith(creds: Creds): Promise<void> {
         state.agentFp = agentFingerprint(currentAgent());
         // Direct chat URLs bypass the board, including links saved by older releases.
         const a = currentAgent();
+        if (!canControlMachine(a) || !hasCap(a, 'pty')) term = freshTerminal();
         state.pendingDeepLink = null;
         if (route?.section === 'machines') {
           state.section = 'machines';
@@ -876,6 +887,7 @@ function handlePeers(peers: AgentInfo[]): void {
     // Same id, different mode/caps (agent reconnected in another mode).
     state.agentFp = afp;
     disposePane();
+    if (!canControlMachine(a) || !hasCap(a, 'pty')) term = freshTerminal();
     ensureSection();
     render();
     return;
@@ -1941,12 +1953,14 @@ function renderProcesses(): string {
   </section>`;
 }
 
-function writeHintFor(pane: string): string {
+function writeHintFor(pane: 'processes' | 'services' | 'terminal' | 'files'): string {
   const a = currentAgent();
-  if (canWrite(a)) return '';
-  return `<div class="notice">当前客户端处于只读模式（${esc(a?.mode || 'plan')}）。要${
-    pane === 'processes' ? '结束进程' : pane === 'services' ? '控制服务' : pane === 'terminal' ? '使用终端' : '编辑文件'
-  }，请在该机器上使用 <code>--mode edit</code> 启动客户端。</div>`;
+  if (pane === 'files') {
+    return canWrite(a) ? '' : '<div class="notice">要编辑文件，请在这台机器上开启编辑权限。</div>';
+  }
+  if (canControlMachine(a)) return '';
+  const action = { processes: '结束进程', services: '控制服务', terminal: '使用终端' }[pane];
+  return `<div class="notice">要${action}，请在这台机器上开启完全访问。</div>`;
 }
 
 function procRowsHtml(): string {
@@ -1958,7 +1972,7 @@ function procRowsHtml(): string {
     (p) => !q || `${p.pid} ${p.name} ${p.command} ${p.user || ''}`.toLowerCase().includes(q),
   );
   if (!list.length) return `<tr><td colspan="8" class="muted pad">没有匹配的进程</td></tr>`;
-  const writable = canWrite(currentAgent());
+  const writable = canControlMachine(currentAgent());
   return list
     .map(
       (p) => `<tr>
@@ -1972,7 +1986,7 @@ function procRowsHtml(): string {
         <td class="num">${
           writable
             ? `<button class="ghost sm danger" data-kill="${p.pid}" data-name="${esc(p.name)}">结束</button>`
-            : '<span class="muted tiny" title="客户端处于只读模式">只读</span>'
+            : '<span class="muted tiny" title="结束进程需要完全访问">仅查看</span>'
         }</td>
       </tr>`,
     )
@@ -2047,8 +2061,8 @@ function renderProcRows(): void {
 }
 
 async function killProc(a: AgentInfo, pid: number, name: string): Promise<void> {
-  if (!canWrite(a)) {
-    reportError('proc.kill', { code: 'MODE_DENIED', message: `当前客户端处于只读模式，无法结束进程 ${pid}` });
+  if (!canControlCurrent(a)) {
+    reportError('proc.kill', { code: 'MODE_DENIED', message: '结束进程需要完全访问。' });
     return;
   }
   if (!window.confirm(`确定要在 ${a.name} 上结束 ${name}（PID ${pid}）吗？\n\n进程将立即结束，此操作无法撤销。`)) return;
@@ -2107,7 +2121,7 @@ function svcRowsHtml(): string {
     (s) => !q || `${s.name} ${s.state} ${serviceLabel(s.state)} ${s.description || ''}`.toLowerCase().includes(q),
   );
   if (!list.length) return `<tr><td colspan="5" class="muted pad">没有匹配的服务</td></tr>`;
-  const writable = canWrite(currentAgent());
+  const writable = canControlMachine(currentAgent());
   return list
     .map(
       (s) => `<tr>
@@ -2125,7 +2139,7 @@ function svcRowsHtml(): string {
                     }>${SERVICE_ACTION[action]}</button>`,
                 )
                 .join('')
-            : '<span class="muted tiny" title="客户端处于只读模式">只读</span>'
+            : '<span class="muted tiny" title="控制服务需要完全访问">仅查看</span>'
         }</td>
       </tr>`,
     )
@@ -2182,8 +2196,8 @@ function renderSvcRows(): void {
 }
 
 async function controlService(a: AgentInfo, name: string, action: 'start' | 'stop' | 'restart'): Promise<void> {
-  if (!canWrite(a)) {
-    reportError('svc.control', { code: 'MODE_DENIED', message: `当前客户端处于只读模式，无法${SERVICE_ACTION[action]}服务 ${name}` });
+  if (!canControlCurrent(a)) {
+    reportError('svc.control', { code: 'MODE_DENIED', message: '控制服务需要完全访问。' });
     return;
   }
   if (svc.busy) return;
@@ -2260,33 +2274,38 @@ function terminalStatusClass(): string {
   return term.status === 'running' ? 'ok' : term.status === 'exited' ? 'warn' : term.status === 'error' ? 'bad' : 'idle';
 }
 
+function canUseTerminal(a: AgentInfo): boolean {
+  return state.section === 'machines' && state.tab === 'terminal' &&
+    canControlCurrent(a) && hasCap(currentAgent(), 'pty');
+}
+
 function renderTerminal(a: AgentInfo): string {
+  if (!canControlMachine(a)) return `<section class="pane">${writeHintFor('terminal')}</section>`;
   if (!hasCap(a, 'pty')) {
     return `<section class="pane"><div class="notice">客户端未启用 <code>pty</code>，暂时无法打开终端。</div></section>`;
   }
-  const writable = canWrite(a);
   return `<section class="pane term">
     <div class="term-bar">
       <span class="pill"><span class="dot ${terminalStatusClass()}"></span>${esc(terminalStatusText())}</span>
       <span class="spacer"></span>
-      <button id="pty-restart" class="ghost sm" ${writable ? '' : 'disabled title="客户端处于只读模式"'}>重启</button>
-      <button id="pty-kill" class="ghost sm danger" ${writable ? '' : 'disabled title="客户端处于只读模式"'}>结束终端</button>
+      <button id="pty-restart" class="ghost sm">重启</button>
+      <button id="pty-kill" class="ghost sm danger">结束终端</button>
     </div>
     <div id="term-note" class="term-note muted tiny" title="通过 xterm.js 显示远程终端，支持 ANSI 颜色、交互程序和窗口缩放。客户端无法加载原生 PTY 时将使用管道。">命令会直接在 ${esc(a.name)} 上执行。</div>
     <div id="term-host" class="term-host"></div>
     <div class="row keys">
-      <button class="ghost sm" data-key="ctrl-c" ${writable ? '' : 'disabled'}>Ctrl+C</button>
-      <button class="ghost sm" data-key="enter" ${writable ? '' : 'disabled'}>Enter</button>
+      <button class="ghost sm" data-key="ctrl-c">Ctrl+C</button>
+      <button class="ghost sm" data-key="enter">Enter</button>
       <button class="ghost sm" data-key="clear">清屏</button>
       <span class="spacer"></span>
       <span class="muted tiny mono" id="term-dims"></span>
       <label class="muted tiny"><input type="checkbox" id="pty-autoscroll" ${term.autoscroll ? 'checked' : ''} /> 自动滚动</label>
     </div>
-    ${writeHintFor('terminal')}
   </section>`;
 }
 
 function wireTerminal(a: AgentInfo): void {
+  if (!canUseTerminal(a)) return;
   void mountTerminal(a).catch((e) => reportError('加载终端', e));
   const autoscroll = document.getElementById('pty-autoscroll') as HTMLInputElement | null;
   if (autoscroll) autoscroll.onchange = () => (term.autoscroll = autoscroll.checked);
@@ -2296,8 +2315,9 @@ function wireTerminal(a: AgentInfo): void {
   if (restart)
     restart.onclick = () => {
       void (async () => {
+        const owner = term;
         await killPty(a, true);
-        await ensurePty(a);
+        if (term === owner) await ensurePty(a);
       })();
     };
   // Hardware-key style shortcuts send the same bytes the emulator would.
@@ -2308,7 +2328,6 @@ function wireTerminal(a: AgentInfo): void {
         xterm?.clear();
         return;
       }
-      if (!canWrite(a)) return;
       if (key === 'ctrl-c') void sendTerminal(a, '\x03');
       if (key === 'enter') void sendTerminal(a, '\r');
     };
@@ -2330,9 +2349,8 @@ async function mountTerminal(a: AgentInfo): Promise<void> {
   host.textContent = '正在加载终端…';
   const { Terminal, FitAddon } = await import('./terminal.js');
   // A slow download must never open a PTY on a machine the user has left.
-  if (termHost !== host || !host.isConnected || currentAgent()?.id !== a.id || xterm) return;
+  if (termHost !== host || !host.isConnected || !canUseTerminal(a) || xterm) return;
   host.textContent = '';
-  const writable = canWrite(a) && hasCap(a, 'pty');
   const t = new Terminal({
     fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace",
     fontSize: 12.5,
@@ -2342,7 +2360,6 @@ async function mountTerminal(a: AgentInfo): Promise<void> {
     cursorStyle: 'bar',
     scrollback: 5000,
     convertEol: false,
-    disableStdin: !writable,
     theme: TERM_THEME,
   });
   xterm = t;
@@ -2371,14 +2388,13 @@ async function mountTerminal(a: AgentInfo): Promise<void> {
     termEnsureTimer = undefined;
     if (xterm !== t || termHost !== host) return;
     fitTerminal();
-    if (writable) void ensurePty(a);
-    else syncPtySize();
+    void ensurePty(a);
   }, 250);
   // xterm only emits this for trusted/user input (typing, Enter, Ctrl+C,
   // paste, IME) — exactly the bytes a terminal must send. Ctrl+C arrives as
   // \x03 and Enter as \r; nothing is transformed here.
   t.onData((data) => {
-    if (canWrite(a)) void sendTerminal(a, data);
+    if (xterm === t) void sendTerminal(a, data);
   });
   t.onResize(() => {
     updateTermDims();
@@ -2390,9 +2406,6 @@ async function mountTerminal(a: AgentInfo): Promise<void> {
   host.addEventListener('mousedown', () => t.focus());
   termResizeObserver = new ResizeObserver(() => scheduleFit());
   termResizeObserver.observe(host);
-  if (!writable) {
-    t.write('\x1b[33m客户端处于只读模式。请使用 --mode edit 重启客户端后使用终端。\x1b[0m\r\n');
-  }
   updateTermDims();
 }
 
@@ -2458,7 +2471,8 @@ function updateTermDims(): void {
 function syncPtySize(): void {
   const t = xterm;
   const id = term.id;
-  if (!t || !id || !state.connected || !state.client) return;
+  const agent = currentAgent();
+  if (!t || !id || !agent || !canUseTerminal(agent)) return;
   const cols = t.cols;
   const rows = t.rows;
   if (!Number.isFinite(cols) || !Number.isFinite(rows) || cols <= 0 || rows <= 0) return;
@@ -2471,13 +2485,14 @@ function syncPtySize(): void {
 }
 
 async function ensurePty(a: AgentInfo): Promise<string | null> {
+  if (!canUseTerminal(a)) return null;
   if (term.id) {
     if (!term.sub) subscribePty(a, term.id);
     syncPtySize();
     return term.id;
   }
   if (term.starting) return term.starting;
-  if (!state.connected || !state.client) return null;
+  const owner = term;
   term.starting = (async (): Promise<string | null> => {
     term.status = 'creating';
     updateTermStatus();
@@ -2485,6 +2500,7 @@ async function ensurePty(a: AgentInfo): Promise<string | null> {
       const cols = xterm?.cols ?? 80;
       const rows = xterm?.rows ?? 24;
       const res = await callOp<{ id: string }>('pty.create', { cols, rows }, 20_000);
+      if (owner !== term || !canControlCurrent(a)) return null;
       const id = String(res?.id || '');
       if (!id) throw new Error('客户端未返回终端 ID');
       term.id = id;
@@ -2500,19 +2516,21 @@ async function ensurePty(a: AgentInfo): Promise<string | null> {
       syncPtySize();
       return id;
     } catch (e) {
+      if (owner !== term) return null;
       term.status = 'error';
       updateTermStatus();
       reportError('pty.create', e);
       return null;
     } finally {
-      term.starting = null;
+      owner.starting = null;
     }
   })();
   return term.starting;
 }
 
 function subscribePty(a: AgentInfo, id: string): void {
-  if (!state.client || !state.connected || term.sub) return;
+  if (!state.client || !canUseTerminal(a) || term.sub) return;
+  const mounted = xterm;
   try {
     // No `since`: this is always a fresh xterm instance (disposePane tears the
     // old one down), so the agent replays its scrollback from the beginning and
@@ -2522,7 +2540,9 @@ function subscribePty(a: AgentInfo, id: string): void {
       `pty.${id}`,
       {},
       {
-        onEvent: (data) => onPtyEvent(data),
+        onEvent: (data) => {
+          if (xterm === mounted && term.id === id && canUseTerminal(a)) onPtyEvent(data);
+        },
         onGap: (from, to) =>
           appendPty(`\r\n\x1b[33m[部分终端输出丢失（${from}–${to}）]\x1b[0m\r\n`),
       },
@@ -2562,9 +2582,10 @@ function updateTermStatus(): void {
 }
 
 async function sendTerminal(a: AgentInfo, data: string): Promise<void> {
-  if (!data || !state.connected) return;
+  if (!data || !canUseTerminal(a)) return;
+  const mounted = xterm;
   const id = term.id ?? (await ensurePty(a));
-  if (!id || term.status !== 'running') return;
+  if (!id || id !== term.id || term.status !== 'running' || xterm !== mounted || !canUseTerminal(a)) return;
   try {
     // Raw bytes only: pty.write takes the exact string xterm produced.
     await callOp('pty.write', { id, data }, 20_000);
@@ -2574,6 +2595,8 @@ async function sendTerminal(a: AgentInfo, data: string): Promise<void> {
 }
 
 async function killPty(a: AgentInfo, quiet = false): Promise<void> {
+  if (!canUseTerminal(a)) return;
+  const owner = term;
   const id = term.id;
   try {
     term.sub?.close();
@@ -2588,6 +2611,7 @@ async function killPty(a: AgentInfo, quiet = false): Promise<void> {
       if (!quiet) reportError('pty.kill', e);
     }
   }
+  if (term !== owner) return;
   term.id = null;
   term.cols = 0;
   term.rows = 0;
