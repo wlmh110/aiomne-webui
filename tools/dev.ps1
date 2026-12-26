@@ -1,5 +1,5 @@
 # Windows: powershell -File tools/dev.ps1 up|down|status
-# Enter your external Hub address and credentials in the browser.
+# Use Device pairing in the desktop app with WebUI address http://127.0.0.1:5181/
 param([ValidateSet('up', 'down', 'status')][string]$Action = 'status')
 
 $ErrorActionPreference = 'Stop'

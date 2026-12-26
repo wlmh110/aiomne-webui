@@ -5,7 +5,8 @@
 // (`caps`: name -> version) and on the agent mode (plan = read-only): a UI must
 // never assume an op exists. Charts are hand-drawn on a <canvas>; the terminal
 // pane is a real xterm.js emulator fed by the agent's ConPTY/PTY.
-import { acceptLink, createLinkManager, isLinkRoute, type ShareTarget } from './link-client.js';
+import { acceptLink, createLinkManager, isLinkRoute, pairingFragment, type DeviceConnection, type ShareTarget } from './link-client.js';
+import { checkDeviceStore, forgetDevice, savedDevice, saveDevice, watchDevice } from './device-store.js';
 import { icon } from './icons.js';
 import { isDocument, resourceType } from './md.js';
 import { mountMarkdownFile, ResourceViewer } from './resource-viewer.js';
@@ -46,14 +47,6 @@ type Section = typeof sections[number][0];
  */
 type Tab = 'overview' | 'processes' | 'services' | 'terminal' | 'files';
 type SortKey = 'cpu' | 'mem';
-
-interface Creds {
-  url: string;
-  room: string;
-  token: string;
-  /** Optional end-to-end encryption secret. */
-  e2e: string;
-}
 
 interface MetricPoint {
   ts: number;
@@ -127,7 +120,6 @@ interface FilesState {
 
 /* ------------------------------------------------------------------ state */
 
-const LS = 'aiomne.creds';
 const CHART_POINTS = 60;
 
 const TAB_ORDER: Tab[] = ['overview', 'processes', 'services', 'terminal', 'files'];
@@ -187,7 +179,7 @@ let fileDocumentViewer: ResourceViewer | undefined;
 
 const state = {
   client: null as FleetClient | null,
-  cfg: null as Creds | null,
+  cfg: null as DeviceConnection | null,
   connected: false,
   connecting: false,
   reconnecting: false,
@@ -209,7 +201,6 @@ const state = {
   lastError: null as UiError | null,
   errorTimer: undefined as number | undefined,
   loginError: '',
-  loginErrorCode: '',
   connReason: '',
   everConnected: false,
 };
@@ -695,7 +686,6 @@ async function callAgentOp<T>(agentId: string, op: string, args: Record<string, 
 }
 
 function updateConnStatus(): void {
-  ensureE2eWarning();
   const el = document.getElementById('conn-status');
   if (!el) return;
   let cls = 'ok';
@@ -710,50 +700,39 @@ function updateConnStatus(): void {
     cls = 'warn';
     text = '暂无在线机器';
   }
-  el.title = state.cfg ? `${text} · ${state.cfg.room} @ ${state.cfg.url}` : text;
+  el.title = state.cfg ? `${text} · ${state.cfg.url}` : text;
   el.innerHTML = `<span class="dot ${cls}"></span><span class="truncate">${esc(text)}</span>`;
 }
 
 /* ------------------------------------------------------------- connection */
 
-function savedCreds(): Creds {
-  try {
-    const raw = JSON.parse(localStorage.getItem(LS) || '{}') as Partial<Creds>;
-    return {
-      url: typeof raw.url === 'string' && raw.url ? raw.url : 'ws://127.0.0.1:8787',
-      room: typeof raw.room === 'string' && raw.room ? raw.room : 'main',
-      token: typeof raw.token === 'string' ? raw.token : '',
-      e2e: typeof raw.e2e === 'string' ? raw.e2e : '',
-    };
-  } catch {
-    return { url: 'ws://127.0.0.1:8787', room: 'main', token: '', e2e: '' };
-  }
-}
+class DeviceRevoked extends Error {}
+let connectionGeneration = 0;
 
-function persistCreds(creds: Creds): void {
-  try {
-    localStorage.setItem(LS, JSON.stringify(creds));
-  } catch {
-    /* private mode etc. */
-  }
-}
-
-function connectWith(creds: Creds): Promise<void> {
+function connectWith(creds: DeviceConnection): Promise<void> {
+  const generation = ++connectionGeneration;
   return new Promise<void>((resolve, reject) => {
     let settled = false;
     let timer: number | undefined;
     const client = new FleetClient({
       url: creds.url,
-      room: creds.room,
-      token: creds.token,
-      e2e: creds.e2e || undefined,
+      device: creds.device,
       client: 'aiomne-web-v2',
-      onPeers: (peers) => handlePeers(peers),
-      onClose: (reason) => {
+      onPeers: (peers) => {
+        if (state.client === client && generation === connectionGeneration) handlePeers(peers);
+      },
+      onClose: (reason, code) => {
+        if (generation !== connectionGeneration) return;
         const wasActive = state.connected && state.client === client;
         if (!wasActive) {
-          settleErr(new Error(`hub closed the connection: ${reason || 'closed'} (wrong token or room?)`));
+          settleErr(code === 4003 ? new DeviceRevoked() : new Error('connection closed'));
           return;
+        }
+        if (code === 4003) return void logout(creds.device.id, true);
+        if (code === 4102) {
+          // Discard cached panes and controls before reconnecting with the new ceiling.
+          clearWorkspace();
+          return void login(creds);
         }
         onSocketClose(reason);
       },
@@ -784,6 +763,13 @@ function connectWith(creds: Creds): Promise<void> {
       .connect()
       .then((peers) => {
         if (settled) return;
+        if (generation !== connectionGeneration) return settleErr(new Error('connection superseded'));
+        // Offline browsers miss the permission-change close frame. Invalidate
+        // local caches even when the same machine is selected on reconnect.
+        if (state.reconnecting && state.peers.some(old => peers.some(p => p.id === old.id && p.mode !== old.mode))) {
+          resetHostState();
+          projectBoard.reset();
+        }
         const previousAgent = state.reconnecting ? state.agentId : null;
         state.client = client;
         state.cfg = creds;
@@ -816,7 +802,6 @@ function connectWith(creds: Creds): Promise<void> {
           state.machinesNotice = a ? fallbackSectionNotice() : '';
         }
         state.tab = availableTabs(a)[0] ?? 'overview';
-        persistCreds(creds);
         settleOk();
         if (route?.session && !(previousAgent && aiExplorer.reconnectingNewTask)) openSessionLink(route.session);
         else render();
@@ -830,29 +815,9 @@ function connectWith(creds: Creds): Promise<void> {
   });
 }
 
-function ensureE2eWarning(): void {
-  const existing = document.querySelector('.e2e-banner');
-  const needsKey =
-    state.connected &&
-    state.peers.some((p) => Number((p.caps as Record<string, number> | undefined)?.e2e) === 1);
-  const hasKey = Boolean(state.cfg?.e2e);
-  if (needsKey && !hasKey) {
-    if (existing) return;
-    const banner = document.createElement('div');
-    banner.className = 'e2e-banner';
-    banner.textContent =
-      'This host requires end-to-end encryption: log in again with the E2E secret (~/.aiomne/e2e-secret.txt) to read or control it.';
-    // Fixed overlay: the app re-renders its container on every state change.
-    document.body.prepend(banner);
-  } else if (existing) {
-    existing.remove();
-  }
-}
-
 function handlePeers(peers: AgentInfo[]): void {
   state.peers = Array.isArray(peers) ? peers : [];
   if (!state.connected) return;
-  ensureE2eWarning();
   const fp = peersFingerprint(state.peers);
   if (fp === state.peersFp) return;
   state.peersFp = fp;
@@ -925,9 +890,12 @@ function scheduleReconnect(): void {
 
 async function attemptReconnect(): Promise<void> {
   if (!state.cfg || state.intentionalClose) return;
+  const creds = state.cfg;
   try {
-    await connectWith(state.cfg);
-  } catch {
+    await connectWith(creds);
+  } catch (error) {
+    if (state.intentionalClose || state.cfg !== creds) return;
+    if (error instanceof DeviceRevoked) return logout(creds.device.id, true);
     state.connected = false;
     state.reconnecting = true;
     updateConnStatus();
@@ -935,9 +903,9 @@ async function attemptReconnect(): Promise<void> {
   }
 }
 
-function logout(): void {
+function clearWorkspace(): void {
+  ++connectionGeneration;
   document.querySelector<HTMLDialogElement>('#link-manager')?.close();
-  try { localStorage.removeItem(LS); localStorage.removeItem(LS + '.paired'); } catch { /* private mode */ }
   state.intentionalClose = true;
   if (state.reconnectTimer !== undefined) {
     window.clearTimeout(state.reconnectTimer);
@@ -968,6 +936,19 @@ function logout(): void {
   state.machinesNotice = '';
   resetHostState();
   state.tab = 'overview';
+  app.replaceChildren();
+  toastHost.replaceChildren();
+}
+
+async function logout(id: string, revoked = false) {
+  clearWorkspace();
+  history.replaceState(null, '', location.pathname);
+  state.loginError = revoked ? '这台设备的授权已失效，请从本地客户端重新配对。' : '';
+  try {
+    await forgetDevice(id, revoked);
+  } catch {
+    state.loginError += '无法清除设备密钥，请在浏览器中清除本站数据。';
+  }
   render();
 }
 
@@ -1135,46 +1116,6 @@ function render(): void {
   renderApp();
 }
 
-/** Parse a hub connection code printed by the Hub with `--show-connection`. */
-function parseConnectionCode(
-  raw: string,
-): { url: string; room: string; token: string; e2e: string } | null {
-  const text = raw.trim();
-  if (!text) return null;
-  let parsed: URL;
-  try {
-    const codeMatch = /^(aiomne|aideskhive|fleetkit):\/\//i.exec(text);
-    if (codeMatch) {
-      const rest = text.slice(codeMatch[0].length);
-      const parts = rest.split('?');
-      const authorityPath = (parts[0] ?? '').replace(/\/+$/, '');
-      const query = parts[1] ?? '';
-      if (!authorityPath) return null;
-      const hostPart = authorityPath.split('/')[0] ?? '';
-      const local = /^(localhost|127\.0\.0\.1|\[::1\])(:|$)/i.test(hostPart);
-      parsed = new URL(`${local ? 'ws' : 'wss'}://${authorityPath}`);
-      parsed.search = query;
-    } else if (/^(wss?|https?):\/\//i.test(text)) {
-      parsed = new URL(text);
-      if (parsed.protocol === 'https:') parsed.protocol = 'wss:';
-      else if (parsed.protocol === 'http:') parsed.protocol = 'ws:';
-    } else {
-      return null;
-    }
-  } catch {
-    return null;
-  }
-  const token = parsed.searchParams.get('token') ?? '';
-  if (!token) return null;
-  const pathname = parsed.pathname.replace(/\/+$/, '');
-  return {
-    url: `${parsed.protocol}//${parsed.host}${pathname}`,
-    room: parsed.searchParams.get('room') || 'main',
-    token,
-    e2e: parsed.searchParams.get('e2e') || '',
-  };
-}
-
 function updateLoginDestination(): void {
   const section = parseHashRoute(location.hash)?.section ?? 'projects';
   const label = sections.find(([id]) => id === section)![1];
@@ -1185,94 +1126,45 @@ function updateLoginDestination(): void {
   if (submit) submit.textContent = state.connecting ? '正在连接…' : '连接并打开' + label;
 }
 
-function renderLogin(): void {
-  const s = savedCreds();
+function renderLogin(retry = false): void {
   app.innerHTML = `
     <div class="login">
-      <form class="card" id="connect-form">
+      <form class="card" id="connect-form" autocomplete="off">
         <div class="login-brand"><span class="logo">${BRAND_MARK}</span><h1>AIOmne</h1></div>
-        <h2>连接到工作区</h2>
+        <h2>${retry ? '重新连接工作区' : '配对这台设备'}</h2>
         <nav id="login-nav" aria-label="连接后打开">
           ${sections.map(([section, label, symbol]) =>
             `<a href="#${section}" data-destination="${section}">${icon(symbol,18)}${label}</a>`).join('')}
         </nav>
-        <label>连接码<input type="password" name="code" placeholder="粘贴 aiomne://… 连接码" spellcheck="false" autocomplete="off" /></label>
-        <div class="login-hint">粘贴后会自动填入连接信息，也可以手动填写下方内容。</div>
-        <div class="login-pair"><label>Hub 地址<input name="url" value="${esc(s.url)}" placeholder="ws://127.0.0.1:8787" spellcheck="false" /></label>
-        <label>房间<input name="room" value="${esc(s.room)}" placeholder="main" spellcheck="false" /></label></div>
-        <label>访问令牌<input name="token" type="password" value="${esc(s.token)}" placeholder="Token" /></label>
-        <label>端到端加密密钥<input name="e2e" type="password" value="${esc(s.e2e)}" placeholder="机器启用加密时填写" /></label>
-        <div class="login-hint">密钥保存在受管机器的 <code>~/.aiomne/e2e-secret.txt</code></div>
-        <button type="submit" ${state.connecting ? 'disabled' : ''}><span id="login-submit-text"></span> ${icon('chevron')}</button>
-        ${
-          state.loginError
-            ? `<div class="err">${state.loginErrorCode ? `<span class="err-code">${esc(state.loginErrorCode)}</span> ` : ''}${esc(
-                state.loginError,
-              )}</div>`
-            : ''
-        }
-        <div class="login-hint">${icon('lock', 13)} 凭据保存在当前浏览器，用于断线重连。</div>
+        ${state.loginError ? `<div class="err" role="alert">${esc(state.loginError)}</div>` : ''}
+        ${retry ? '<button id="retry-device" type="button">重新连接</button>' : ''}
+        <p class="sub">在电脑的 AIOmne 客户端生成配对链接。用本设备扫描二维码，或在下方粘贴链接。</p>
+        <label>一次性配对链接
+          <input required type="password" name="pair" placeholder="https://…/#connect/…" spellcheck="false"
+            autocapitalize="off" autocomplete="off" />
+        </label>
+        <div class="login-hint">链接 10 分钟内有效，仅限自己的设备使用。</div>
+        <button type="submit"><span id="login-submit-text"></span> ${icon('chevron')}</button>
+        <div class="login-hint">${icon('lock', 13)} 密钥保存在此浏览器，可在电脑端随时撤销授权。</div>
       </form>
     </div>`;
-
   updateLoginDestination();
-  const form = document.getElementById('connect-form') as HTMLFormElement | null;
-  if (!form) return;
-  const field = (name: string): HTMLInputElement | null => form.elements.namedItem(name) as HTMLInputElement | null;
-  const fillFromCode = (raw: string): boolean => {
-    const code = parseConnectionCode(raw);
-    if (!code) return false;
-    const set = (name: string, value: string): void => {
-      const el = field(name);
-      if (el) el.value = value;
-    };
-    set('url', code.url);
-    set('room', code.room);
-    set('token', code.token);
-    if (code.e2e) set('e2e', code.e2e);
-    return true;
-  };
-  const codeInput = field('code');
-  if (codeInput) {
-    codeInput.addEventListener('input', () => {
-      fillFromCode(codeInput.value);
-    });
-    codeInput.addEventListener('paste', () => {
-      window.setTimeout(() => fillFromCode(codeInput.value), 0);
-    });
-  }
-  form.onsubmit = (e) => {
-    e.preventDefault();
-    // A pasted connection code wins over whatever is still in the other fields.
-    if (codeInput?.value.trim()) fillFromCode(codeInput.value);
-    const fd = new FormData(form);
-    const creds: Creds = {
-      url: String(fd.get('url') || '').trim(),
-      room: String(fd.get('room') || '').trim() || 'main',
-      e2e: String(fd.get('e2e') || '').trim(),
-      token: String(fd.get('token') || ''),
-    };
-    if (!creds.url) {
-      state.loginError = '请填写 Hub 地址';
-      state.loginErrorCode = 'BAD_REQUEST';
-      renderLogin();
-      return;
+  const form = app.querySelector<HTMLFormElement>('#connect-form')!;
+  const again = form.querySelector<HTMLButtonElement>('#retry-device');
+  if (again) again.onclick = () => location.reload();
+  form.onsubmit = event => {
+    event.preventDefault();
+    const input = form.querySelector('input')!;
+    let hash: string;
+    try {
+      hash = pairingFragment(input.value);
+    } catch {
+      state.loginError = '请粘贴本地客户端生成的设备配对链接。';
+      return renderLogin(retry);
     }
-    state.loginError = '';
-    state.loginErrorCode = '';
-    state.connecting = true;
-    renderLogin();
-    try { localStorage.removeItem(LS + '.paired'); } catch { /* private mode */ }
-    void connectWith(creds).catch((err: unknown) => {
-      state.connecting = false;
-      state.reconnecting = false;
-      state.client = null;
-      state.connected = false;
-      const ui = toUiError(err);
-      state.loginError = ui.detail || ui.text;
-      state.loginErrorCode = ui.code || '';
-      renderLogin();
-    });
+    input.value = '';
+    linkPage = true;
+    void openLink(location.hash, hash);
   };
 }
 
@@ -1303,7 +1195,7 @@ function renderApp(projectSession?: { provider: string; id: string }): void {
         <span class="muted" id="busy-slot">${state.busy > 0 ? '处理中…' : ''}</span>
         ${aiSection ? '<span id="ai-overview"></span>' : ''}
         <span id="conn-status" class="conn"></span>
-        <button id="link-manager-open" class="ghost" title="设备配对与分享管理" aria-label="设备配对与分享管理">${icon('link',17)}<span>配对与分享</span></button>
+        <button id="link-manager-open" class="ghost" title="管理会话分享" aria-label="管理会话分享">${icon('link',17)}<span>会话分享</span></button>
         <button id="logout" class="ghost mini-icon" title="退出登录" aria-label="退出登录">${icon('logout',17)}</button>
       </header>
       <div id="codex-inbox" role="status" aria-live="polite" hidden></div>
@@ -1343,7 +1235,7 @@ function aiSectionHtml(a: AgentInfo | undefined): string {
       </div></div></div>`;
   }
   if (!a) {
-    return `<div class="ai-section"><div class="muted pad">暂无在线机器，请检查本地 AIOmne 服务。</div></div>`;
+    return `<div class="ai-section"><div class="muted pad">暂无在线机器。请确认电脑上的 AIOmne 已连接，支持设备配对，并使用同一房间和端到端密钥。</div></div>`;
   }
   return `<div class="ai-section" id="ai-section">
     <div class="ai-workspace" id="ai-workspace">${aiExplorer.render()}</div>
@@ -1355,7 +1247,7 @@ function machinesSectionHtml(a: AgentInfo | undefined, tabs: Tab[]): string {
   return `<div class="layout machines">
     <aside aria-label="选择机器">
       <div id="hosts">${hostsHtml()}</div>
-      <div class="machine-room">${icon('network')}<span class="truncate">房间 · ${esc(state.cfg?.room || '—')}</span></div>
+      <div class="machine-room">${icon('network')}<span class="truncate">服务器 · ${esc(state.cfg?.url || '—')}</span></div>
     </aside>
     <main>
       ${
@@ -1370,7 +1262,7 @@ function machinesSectionHtml(a: AgentInfo | undefined, tabs: Tab[]): string {
       </div>
       <nav class="tabs" id="tabs" aria-label="机器工具">${tabsHtml(tabs)}</nav>` : ''}
       <div id="pane">${a ? renderPane(a) : `<div class="machine-empty">${icon('monitor', 32)}
-        <strong>暂无在线机器</strong><span>在目标机器上启动 AIOmne 客户端，连接到同一房间后即可查看。</span></div>`}</div>
+        <strong>暂无在线机器</strong><span>请在电脑上启动支持设备配对的新版 AIOmne，确认已连接并使用同一房间和端到端密钥。</span></div>`}</div>
     </main>
   </div>`;
 }
@@ -1472,7 +1364,10 @@ function wireShell(): void {
   const links = document.getElementById('link-manager-open');
   if (links) links.onclick = () => void showLinks();
   const logoutBtn = document.getElementById('logout');
-  if (logoutBtn) logoutBtn.onclick = () => logout();
+  if (logoutBtn) logoutBtn.onclick = () => {
+    if (state.cfg && confirm(`退出将清除此浏览器（${state.cfg.device.id.slice(0, 6)}）保存的密钥，下次需重新配对。已发出的分享仍有效，若需一并撤销，请在电脑的「设备配对」中撤销此设备。确定退出吗？`))
+      void logout(state.cfg.device.id);
+  };
   document.querySelectorAll<HTMLElement>('#app-nav [data-section]').forEach((el) => {
     el.onclick = () => {
       const section = el.dataset.section as Section | undefined;
@@ -3021,42 +2916,73 @@ function linkNotice(message: string, exit = false) {
 }
 
 async function boot() {
-  if (linkPage) {
-    linkNotice('正在验证加密链接…');
-    try {
-      const result = await acceptLink();
-      if ('guest' in result) {
-        const { mountShareView } = await import('./share-view.js');
-        mountShareView(app, result.guest);
-        // Safari may restore a frozen tab without reloading or revalidating the ticket.
-        window.addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
-        return;
-      }
-      linkPage = false;
-      history.replaceState(null, '', location.pathname);
-      await connectWith(result.creds);
-      try {
-        if (localStorage.getItem(LS) !== JSON.stringify(result.creds)) throw new Error();
-        localStorage.setItem(LS + '.paired', '1');
-        toast('设备已配对');
-      } catch { toast('浏览器无法保存凭证，关闭页面后需重新配对。'); }
-    } catch (e) {
-      state.connecting = false;
-      linkNotice(linkPage && e instanceof Error ? e.message : '连接未完成，请生成新的配对链接。', true);
-    }
-    return;
-  }
-  const creds = savedCreds();
-  let paired = false;
-  try { paired = localStorage.getItem(LS + '.paired') === '1'; } catch { /* private mode */ }
-  if (paired && creds.token) {
-    linkNotice('正在连接已配对的设备…');
-    try { await connectWith(creds); return; }
-    catch {
-      state.connecting = false;
-      state.loginError = '自动连接失败，请检查网络或重新配对。';
-    }
-  }
+  // Remove credentials saved by the previous, shared-token WebUI. Never use
+  // them as a fallback if a device is denied or the network is unavailable.
+  try {
+    if (localStorage.getItem('aiomne.creds')) state.loginError = '配对方式已升级，请从本地客户端重新配对。';
+    localStorage.removeItem('aiomne.creds');
+    localStorage.removeItem('aiomne.creds.paired');
+  } catch { /* restricted storage */ }
+  if (linkPage) return openLink();
+  try {
+    const creds = await savedDevice();
+    if (creds) return login(creds);
+  } catch { state.loginError = '无法读取设备密钥，请允许本站存储数据后刷新。'; }
   render();
 }
+
+async function openLink(destination = '', hash = location.hash) {
+  linkNotice('正在验证加密链接…');
+  try {
+    const result = await acceptLink(async (privateKey, key) => {
+      await checkDeviceStore(privateKey, key);
+      if (await savedDevice() && !confirm('此浏览器已有配对。继续将替换当前连接，其他设备不受影响。'))
+        throw new Error('已取消配对。');
+    }, hash);
+    if ('guest' in result) {
+      const { mountShareView } = await import('./share-view.js');
+      mountShareView(app, result.guest);
+      return;
+    }
+    try {
+      await saveDevice(result.creds);
+    } catch {
+      throw new Error('未能保存设备密钥。请检查浏览器存储设置，在本地客户端撤销这次配对后重新生成链接。');
+    }
+    linkPage = false;
+    history.replaceState(null, '', location.pathname + destination);
+    await login(result.creds, true);
+  } catch (e) {
+    linkNotice(e instanceof Error ? e.message : '无法打开链接，请检查来源。', true);
+  }
+}
+
+async function login(creds: DeviceConnection, fresh = false) {
+  linkNotice('正在连接已配对的设备…');
+  state.loginError = '';
+  const pending = connectWith(creds);
+  const generation = connectionGeneration;
+  try {
+    await pending;
+    if (fresh) toast('设备已配对 · ' + creds.device.id.slice(0, 6));
+  } catch (error) {
+    if (generation !== connectionGeneration) return;
+    if (error instanceof DeviceRevoked) return logout(creds.device.id, true);
+    state.connecting = false;
+    state.loginError = '连接失败，配对仍保留。请检查网络和服务器状态后重试。';
+    renderLogin(true);
+  }
+}
+
+watchDevice((id, revoked) => {
+  if (linkPage || (!state.cfg && !state.connecting) || (id && state.cfg?.device.id === id)) return;
+  clearWorkspace();
+  history.replaceState(null, '', location.pathname);
+  if (id) return location.reload();
+  state.loginError = revoked ? '这台设备的授权已失效，请从本地客户端重新配对。' : '此浏览器已退出。';
+  renderLogin();
+});
+
+// A frozen tab must re-check the authorization before displaying its workspace.
+window.addEventListener('pageshow', event => { if (event.persisted) location.reload(); });
 void boot();

@@ -56,5 +56,7 @@ export default defineConfig({
   // such as https://www.example.com/aiomne/ (the outer proxy strips it).
   base: './',
   define: { __BUILD__: JSON.stringify(buildId) },
-  server: { port: 5181, host: true },
+  // Development tools and source maps are local. Publish only the built dist/.
+  server: { port: 5181, host: '127.0.0.1' },
+  preview: { port: 5181, host: '127.0.0.1' },
 });

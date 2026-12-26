@@ -19,7 +19,7 @@ npm ci
 npm run dev:web
 ```
 
-打开 [本地 WebUI](http://127.0.0.1:5181/)，输入连接码，或填写 Hub 地址、房间、令牌和设备使用的端到端加密密钥。本地 Hub 地址示例为 `ws://127.0.0.1:8787`。公网使用 HTTPS 和 `wss://`。连接参数在浏览器中填写，无需写入前端源码或构建环境。
+在电脑的 AIOmne 客户端连接 Hub、启用端到端加密，选择「设备配对」，将 WebUI 地址设为 [本地 WebUI](http://127.0.0.1:5181/)，生成一次性邀请。在浏览器中扫码、打开或粘贴配对链接。公网使用 HTTPS 和 WSS。浏览器只持有自己的设备密钥。可在本机客户端调整权限或撤销单台设备。详见[配对步骤](docs/SHARING.md)和[升级前的安全检查](docs/SECURITY-REVIEW.md)。
 
 ## 构建与发布
 
@@ -29,7 +29,7 @@ npm run build
 npm run preview
 ```
 
-将 `apps/web/dist/` 发布到静态网站即可。也可以把产物目录交给 Hub 的 `--static` 选项。详见[部署说明](https://github.com/wlmh110/aiomne-hub/blob/main/docs/INSTALL.md)。更新网页不需要重新编译桌面端。
+将 `apps/web/dist/` 发布到静态网站即可。也可以把产物目录交给 Hub 的 `--static` 选项。详见[部署说明](https://github.com/wlmh110/aiomne-hub/blob/main/docs/INSTALL.md)。首次使用设备配对时，请同时升级 Hub、本机后台和桌面界面。
 
 | 目录 | 用途 |
 | --- | --- |
@@ -46,7 +46,7 @@ For AI-assisted deployment, start with [AIreadme.md](./AIreadme.md).
 
 This repository builds the standalone browser UI. The [server repository](https://github.com/wlmh110/aiomne-hub) provides the Hub, per-machine agent and desktop applications. Each repository includes its own copy of the protocol and SDK so it can build independently.
 
-Use Node.js 22.13 or later. Run `npm ci` and `npm run dev:web` to develop locally on port 5181. Enter the Hub connection details in the browser. Run `npm run build` and serve `apps/web/dist/` from a static host or mount it in the Hub. Keep connection credentials out of the static bundle.
+Use Node.js 22.13 or later. Run `npm ci` and `npm run dev:web` to develop locally on port 5181. In the desktop app, connect to the Hub, enable encryption and open Device pairing. Set the Web UI address to `http://127.0.0.1:5181/` and open the one-time invitation in your browser. Each browser has its own key and can be revoked independently. Run `npm run build` and serve `apps/web/dist/` from a static host or mount it in the Hub. Keep connection credentials out of the static bundle.
 
 ## License
 

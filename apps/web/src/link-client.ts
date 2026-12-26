@@ -1,16 +1,17 @@
-import type { FleetClient } from '@aiomne/client';
+import type { DeviceIdentity, FleetClient } from '@aiomne/client';
 import { deriveE2eKey, open, seal, type Sealed } from '@aiomne/protocol/crypto';
 
 type Permission = 'read' | 'write';
-type Creds = { url: string; room: string; token: string; e2e: string };
+export type DeviceConnection = { url: string; device: DeviceIdentity };
 export type ShareTarget = { agentId: string; provider: string; sessionId: string; title: string; canWrite: boolean };
 export type LinkRecord = {
-  id: string; kind: 'pair' | 'share'; title: string; createdAt: number; expiresAt: number;
-  usedAt?: number; revokedAt?: number; permission: Permission; canWrite: boolean;
+  id: string; kind: 'share'; title: string; createdAt: number; expiresAt: number;
+  usedAt?: number; revokedAt?: number; permission: Permission; canWrite: boolean; writeLimited?: boolean;
 };
 export type LinkManagerApi = {
+  readonly deviceLabel: string;
   list(): Promise<LinkRecord[]>;
-  create(target: ShareTarget | undefined, minutes: number, permission: Permission): Promise<{ url: string; record: LinkRecord }>;
+  create(target: ShareTarget, minutes: number, permission: Permission): Promise<{ url: string; record: LinkRecord }>;
   update(id: string, changes: { minutes?: number; permission?: Permission }): Promise<void>;
   revoke(id: string): Promise<void>;
 };
@@ -42,9 +43,8 @@ function hubUrl(base: string) {
   return url.href.replace(/\/$/, '');
 }
 
-export function createLinkManager(client: FleetClient, creds: Creds): LinkManagerApi {
-  let ownerKey: Promise<CryptoKey> | undefined;
-  const key = () => ownerKey ??= deriveE2eKey(creds.e2e || creds.token.padEnd(8, '\0'));
+export function createLinkManager(client: FleetClient, creds: DeviceConnection): LinkManagerApi {
+  const owner = creds.device.key;
   const call = <T>(op: string, args = {}) => client.call<T>('hub', 'hub.link.' + op, args, 12000);
   const deadline = async (minutes: number) => {
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > 10080) throw new Error('有效期须为 1 至 10080 分钟。');
@@ -54,41 +54,39 @@ export function createLinkManager(client: FleetClient, creds: Creds): LinkManage
   const toRecord = async ({ label, grant: _, ...row }: StoredLink): Promise<LinkRecord> => {
     let title = '加密会话';
     try {
-      const info = await open(await key(), label) as { id: string; title: string };
+      const info = await open(owner, label) as { id: string; title: string };
       if (info.id === row.id) title = info.title;
     } catch { /* Revocation must still work after key rotation. */ }
     return { ...row, title };
   };
   return {
+    deviceLabel: creds.device.id.slice(0, 6),
     async list() { return Promise.all((await call<StoredLink[]>('list')).map(toRecord)); },
     async create(target, minutes, permission) {
       if (!crypto.subtle) throw new Error('请使用 HTTPS 打开网页。');
-      if (target && (!creds.e2e || !client.encrypted)) throw new Error('会话分享需要启用端到端加密。');
+      if (!client.encrypted) throw new Error('会话分享需要启用端到端加密。');
+      if (!target?.sessionId || !target.agentId || !target.provider) throw new Error('请先打开要分享的会话。');
+      if (!target.canWrite && permission === 'write') throw new Error('此会话仅支持只读分享。');
       const hub = hubUrl(creds.url);
       const origin = hubUrl(location.origin);
       const id = random(16), secret = random(32);
-      const kind = target ? 'share' : 'pair';
-      const title = target ? target.title.slice(0, 500) : '设备配对';
-      const [owner, guest, proof] = await Promise.all([key(), deriveE2eKey(secret), proofOf(id, secret)]);
-      const expiresAt = await deadline(target ? minutes : 10);
+      const title = target.title.slice(0, 500);
+      const [guest, proof, expiresAt] = await Promise.all([deriveE2eKey(secret), proofOf(id, secret), deadline(minutes)]);
       const label = await seal(owner, { id, title });
-      const box = await seal(guest, target
-        ? { kind: 'share.v1', linkId: id, title }
-        : { kind: 'device.v1', linkId: id, url: hub, room: creds.room, token: creds.token, e2e: creds.e2e });
-      const grant = target && await seal(owner, {
+      const box = await seal(guest, { kind: 'share.v1', linkId: id, title });
+      const grant = await seal(owner, {
         kind: 'session.v1', linkId: id, agentId: target.agentId, provider: target.provider,
         sessionId: target.sessionId, secret, permission, expiresAt,
       });
-      const row = await call<StoredLink>('create', { id, kind, proof, label, box, expiresAt, grant,
-        agentId: target?.agentId, canWrite: target?.canWrite, permission: target ? permission : 'read' });
-      const frag = (target ? '#share/' : '#connect/') + id + '.' + secret;
+      const row = await call<StoredLink>('create', { id, kind: 'share', proof, label, box, expiresAt, grant,
+        agentId: target.agentId, canWrite: target.canWrite, permission });
+      const frag = '#share/' + id + '.' + secret;
       const url = location.origin + location.pathname + frag + (hub === origin ? '' : '/' + encodeURIComponent(hub));
       return { url, record: await toRecord(row) };
     },
     async update(id, changes) {
       const row = (await call<StoredLink[]>('list')).find(item => item.id === id);
       if (!row?.grant) throw new Error('分享已失效。');
-      const owner = await key();
       const grant = await open(owner, row.grant) as Record<string, unknown>;
       if (grant.linkId !== id || grant.kind !== 'session.v1') throw new Error('无法验证原会话。');
       const permission = changes.permission ?? row.permission;
@@ -106,10 +104,11 @@ const invalid = '链接已使用、已过期或已撤销。请向分享者索取
 const network = '暂时无法连接服务器，请检查网络后重试。';
 export const isLinkRoute = () => /^#(?:connect|share|shared)\//.test(location.hash);
 class LinkEnded extends Error {
-  constructor(readonly code: number) { super(invalid); }
+  readonly code: number;
+  constructor(code: number) { super(invalid); this.code = code; }
 }
 
-function handshake(hub: string, id: string, kind: 'pair' | 'share', auth: { proof: string } | { ticket: string }) {
+function handshake(hub: string, id: string, kind: 'pair' | 'share', auth: { proof: string; publicKey?: string } | { ticket: string }) {
   return new Promise<{ ws: WebSocket; ready: Ready }>((resolve, reject) => {
     const ws = new WebSocket(hub + '/ws');
     const timer = window.setTimeout(() => { reject(new Error(network)); ws.close(); }, 12000);
@@ -135,14 +134,28 @@ function handshake(hub: string, id: string, kind: 'pair' | 'share', auth: { proo
   });
 }
 
-export async function acceptLink(): Promise<{ creds: Creds } | { guest: GuestClient }> {
-  const match = /^#(connect|share)\/([\w-]{22})\.([\w-]{43})(?:\/(.+))?$/.exec(location.hash);
-  const restore = /^#shared\/([\w-]{22})$/.exec(location.hash);
+const linkPattern = /^#(connect|share)\/([\w-]{22})\.([\w-]{43})(?:\/(.+))?$/;
+
+/** Pasting uses only the pairing fragment. Never navigate to a supplied page. */
+export function pairingFragment(input: string): string {
+  const url = new URL(input.trim(), location.href);
+  const match = linkPattern.exec(url.hash);
+  if (!match || match[1] !== 'connect' || url.search || url.username || url.password ||
+      !/^https?:$/.test(url.protocol)) throw new Error('请粘贴本地客户端生成的设备配对链接。');
+  if (match[4] || url.origin === location.origin) return url.hash;
+  return url.hash + '/' + encodeURIComponent(hubUrl(url.origin));
+}
+
+type PairingCheck = (privateKey: CryptoKey, key: CryptoKey) => Promise<void>;
+export async function acceptLink(checkStorage?: PairingCheck, hash = location.hash): Promise<{ creds: DeviceConnection } | { guest: GuestClient }> {
+  const match = linkPattern.exec(hash);
+  const restore = /^#shared\/([\w-]{22})$/.exec(hash);
   const id = (match?.[2] || restore?.[1]) ?? '';
   const pair = match?.[1] === 'connect';
   const path = location.pathname;
   history.replaceState(null, '', path + (!pair && id ? '#shared/' + id : '#connect/invalid'));
-  if (!id || !crypto.subtle) throw new Error(invalid);
+  if (!crypto.subtle) throw new Error('请通过 HTTPS 打开此链接。');
+  if (!id) throw new Error(invalid);
   let saved: Ticket | undefined;
   if (restore) {
     try { saved = JSON.parse(sessionStorage.getItem(storageKey(id)) || 'null'); } catch { /* unavailable */ }
@@ -153,20 +166,27 @@ export async function acceptLink(): Promise<{ creds: Creds } | { guest: GuestCli
     throw new Error('已取消连接。');
   const secret = saved?.secret || match![3]!;
   const key = await deriveE2eKey(secret);
-  const auth = saved ? { ticket: saved.ticket } : { proof: await proofOf(id, secret) };
+  const identity = pair ? await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify'],
+  ) : undefined;
+  if (identity) await checkStorage?.(identity.privateKey, key);
+  const publicKey = identity && encode(new Uint8Array(await crypto.subtle.exportKey('spki', identity.publicKey)));
+  const auth = saved ? { ticket: saved.ticket } : { proof: await proofOf(id, secret), publicKey };
   const { ws, ready } = await handshake(hub, id, pair ? 'pair' : 'share', auth).catch(error => {
+    if (error instanceof LinkEnded && pair) throw new Error('配对链接已使用、过期或撤销。请在本地客户端重新生成。');
     if (error instanceof LinkEnded && saved) try { sessionStorage.removeItem(storageKey(id)); } catch { /* unavailable */ }
     throw error;
   });
   try {
     if (!saved) {
       if (!ready.box) throw new Error(invalid);
-      const box = await open(key, ready.box) as Creds & { kind: string; linkId: string; title: string };
+      const box = await open(key, ready.box) as { kind: string; linkId: string; title: string; secret: string };
       if (box.linkId !== id) throw new Error(invalid);
       if (pair) {
-        if (box.kind !== 'device.v1' || box.url !== hub || !box.room || !box.token || typeof box.e2e !== 'string')
-          throw new Error(invalid);
-        return { creds: { url: hub, room: box.room, token: box.token, e2e: box.e2e } };
+        ws.close();
+        if (!identity || box.kind !== 'device.v2' || typeof box.secret !== 'string' || !/^[\w-]{43}$/.test(box.secret) ||
+            Object.keys(box).some(k => !['kind', 'linkId', 'secret'].includes(k))) throw new Error(invalid);
+        return { creds: { url: hub, device: { id, privateKey: identity.privateKey, key: await deriveE2eKey(box.secret) } } };
       }
       if (box.kind !== 'share.v1' || !ready.ticket) throw new Error(invalid);
       saved = { id, secret, hub, title: box.title, ticket: ready.ticket, expiresAt: ready.expiresAt };
@@ -180,13 +200,17 @@ export async function acceptLink(): Promise<{ creds: Creds } | { guest: GuestCli
 
 class SharedSession implements GuestClient {
   status: GuestStatus;
+  private access: Ticket;
+  private key: CryptoKey;
   onStatus = (_status: GuestStatus) => {};
   private socket?: WebSocket;
   private stopped = false;
   private retry?: number;
   private pending = new Map<string, { resolve: (data: Sealed) => void; reject: (err: Error) => void }>();
 
-  constructor(private access: Ticket, private key: CryptoKey, ws: WebSocket, ready: Ready) {
+  constructor(access: Ticket, key: CryptoKey, ws: WebSocket, ready: Ready) {
+    this.access = access;
+    this.key = key;
     this.status = { title: access.title, state: 'online', expiresAt: ready.expiresAt, permission: ready.permission };
     this.bind(ws, ready);
   }

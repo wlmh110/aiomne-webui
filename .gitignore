@@ -26,3 +26,7 @@ dist/
 **/local-token.json
 **/e2e-secret.txt
 **/agent-runtime.json
+
+# Local credentials and private authorization snapshots
+**/links-v1.json
+**/links-v1.json.tmp

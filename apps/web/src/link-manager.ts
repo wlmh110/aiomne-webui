@@ -8,18 +8,17 @@ const date = new Intl.DateTimeFormat('zh-CN', {
 });
 
 function active(row: LinkRecord): boolean {
-  return !row.revokedAt && row.expiresAt > Date.now() && (row.kind === 'share' || !row.usedAt);
+  return !row.revokedAt && row.expiresAt > Date.now();
 }
 
 function state(row: LinkRecord): string {
   if (row.revokedAt) return '已失效';
-  if (row.usedAt && row.kind === 'pair') return '已配对';
   if (!active(row)) return '已过期';
   return row.usedAt ? '已领取' : '未领取';
 }
 
 function description(row: LinkRecord): string {
-  return row.kind === 'pair' ? '设备配对' : `会话分享 · ${row.permission === 'write' ? '读写' : '只读'}`;
+  return `会话分享 · ${row.permission === 'write' ? '读写' : '只读'}`;
 }
 
 function settings(canWrite: boolean, editing?: LinkRecord): string {
@@ -37,21 +36,20 @@ function settings(canWrite: boolean, editing?: LinkRecord): string {
   </div>
   <div class="lm-note">${editing ? '填写分钟数后，从保存时重新计时。' : ''}可设 1 分钟至 7 天。</div>
   ${canWrite ? '<div class="lm-warning">读写允许访客向本机 AI 下指令，可能修改文件或执行其他任务。</div>'
+    : editing?.writeLimited ? '<div class="lm-warning">保存后将保持只读，即使设备或电脑恢复写入权限。</div>'
     : '<div class="lm-note">此会话仅支持只读分享。</div>'}`;
 }
 
 function renderRow(row: LinkRecord): string {
-  const pair = row.kind === 'pair';
-  const paired = pair && row.usedAt;
   return `<div class="lm-row">
-      <strong>${esc(pair ? '设备配对' : row.title || '未命名会话')}</strong>
+      <strong>${esc(row.title || '未命名会话')}</strong>
       <span class="lm-state ${active(row) ? 'lm-active' : ''}">${state(row)}</span>
     </div>
-    <div class="lm-note">${pair ? '' : description(row) + ' · '}${date.format(row.createdAt)} 创建</div>
-    <div class="lm-note">${paired ? '凭证已保存在对方浏览器中，配对链接已失效。'
-      : row.revokedAt ? date.format(row.revokedAt) + ' 已撤销' : date.format(row.expiresAt) + ' 到期'}</div>
+    <div class="lm-note">${description(row)} · ${date.format(row.createdAt)} 创建</div>
+    ${row.writeLimited && active(row) ? '<div class="lm-warning">当前受设备权限或电脑状态限制。恢复后访客可再次发送消息，若要保持只读，请修改权限并保存。</div>' : ''}
+    <div class="lm-note">${row.revokedAt ? date.format(row.revokedAt) + ' 已撤销' : date.format(row.expiresAt) + ' 到期'}</div>
     ${active(row) ? `<div class="lm-actions">
-      ${pair ? '' : `<button class="ghost" data-action="edit">${icon('edit')}修改时间和权限</button>`}
+      <button class="ghost" data-action="edit">${icon('edit')}修改时间和权限</button>
       <button class="ghost danger" data-action="revoke">立即失效</button>
     </div>` : ''}`;
 }
@@ -75,7 +73,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
   dialog.setAttribute('aria-labelledby', 'lm-title');
   dialog.innerHTML = `
     <div class="lm-top lm-row">
-      <h2 id="lm-title">${icon(target ? 'chat' : 'lock', 20)}${target ? '分享当前会话' : '设备配对与分享管理'}</h2>
+      <h2 id="lm-title">${icon(target ? 'chat' : 'link', 20)}${target ? '分享当前会话' : '管理会话分享'}</h2>
       <button class="ghost" data-action="close" aria-label="关闭" autofocus>${icon('close', 18)}</button>
     </div>
     <div class="lm-body">
@@ -83,16 +81,16 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
         <form id="lm-create">
           ${target ? `<strong>${esc(clientName(target.provider))} · ${esc(target.title || '未命名会话')}</strong>
             <div class="lm-note">访客可以查看本会话已有和后续的对话文字。请先检查是否包含敏感信息。链接只能领取一次，到期后访客将失去访问权。</div>
-            ${settings(target.canWrite)}` : `<strong>为自己的另一台设备配对</strong>
-            <div class="lm-note">链接 10 分钟内有效，只能使用一次。配对后，浏览器会在本地保存凭证。</div>
-            <div class="lm-warning">配对设备拥有工作区完整权限。配对成功后，链接失效不会撤销设备权限。只分享单个会话，请打开会话并点标题旁的分享按钮。</div>`}
-          <button class="lm-primary" type="submit">生成一次性${target ? '分享' : '配对'}链接</button>
+            ${settings(target.canWrite)}
+            <button class="lm-primary" type="submit">生成一次性分享链接</button>`
+            : `<div class="lm-note">打开会话，点标题旁的分享按钮即可生成限时链接。如需配对自己的设备，请在电脑的 AIOmne 客户端操作。</div>`}
         </form>
         <div id="lm-result" hidden></div>
         <div class="lm-row lm-heading">
-          <h3>链接管理</h3>
+          <h3>本设备发出的分享 · <bdi>${esc(api.deviceLabel)}</bdi></h3>
           <button class="ghost" data-action="refresh" aria-label="刷新链接列表">${icon('refresh')}刷新</button>
         </div>
+        <div class="lm-note">可用这 6 位编号在电脑的「设备配对」里找到当前浏览器、修改权限或撤销授权。</div>
         <div id="lm-fetch" class="lm-note" role="status">正在获取链接…</div>
         <div id="lm-list"></div>
       </fieldset>
@@ -124,7 +122,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
     issued = row.id;
     form.hidden = true;
     result.hidden = false;
-    result.innerHTML = `<strong>${esc(target?.title || (target ? '未命名会话' : '设备配对'))}</strong>
+    result.innerHTML = `<strong>${esc(target?.title || '未命名会话')}</strong>
       <div class="lm-note"></div>
       <canvas hidden role="img" aria-label="一次性链接二维码"></canvas>
       <div class="lm-copy">
@@ -166,8 +164,8 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
       status.textContent = current?.usedAt ? '链接已领取，不能再次使用。' : '此链接已失效。';
     } else if (current) {
       result.querySelector('.lm-note')!.textContent = `${description(current)} · ${date.format(current.expiresAt)} 到期`;
-      result.querySelector('.lm-warning')!.textContent = current.kind === 'pair' ? '仅用于自己的设备，请勿发给访客。'
-        : current.permission === 'write' ? '访客可查看会话原文、向本机 AI 下指令，可能修改文件。' : '访客可查看此会话的原文。';
+      result.querySelector('.lm-warning')!.textContent = current.permission === 'write'
+        ? '访客可查看会话原文、向本机 AI 下指令，可能修改文件。' : '访客可查看此会话的原文。';
     }
     const items = new Map(Array.from(list.children as HTMLCollectionOf<HTMLElement>, el => [el.dataset.id, el]));
     let index = 0;
@@ -177,11 +175,12 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
       if (active(row)) nextExpiry = Math.min(nextExpiry, row.expiresAt);
       const item = items.get(row.id) ?? document.createElement('div');
       item.dataset.id = row.id;
-      const key = JSON.stringify([state(row), row.permission, row.canWrite, row.title, row.expiresAt]);
+      const key = JSON.stringify([state(row), row.permission, row.canWrite, row.writeLimited, row.title, row.expiresAt]);
       if (item.dataset.state !== key) {
         const summary = renderRow(row);
         const editor = item.querySelector('form');
-        if (editor && active(row) && row.kind === 'share' && editor.dataset.canWrite === String(row.canWrite)) {
+        if (editor && active(row) && editor.dataset.canWrite === String(row.canWrite) &&
+            editor.dataset.writeLimited === String(!!row.writeLimited)) {
           item.querySelector('.lm-summary')!.innerHTML = summary;
         } else {
           item.innerHTML = `<div class="lm-summary">${summary}</div>`;
@@ -232,8 +231,9 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
 
   form.onsubmit = event => {
     event.preventDefault();
-    const minutes = form.querySelector('input')?.valueAsNumber ?? 10;
-    const permission = target?.canWrite && form.querySelector('select')?.value === 'write' ? 'write' : 'read';
+    if (!target) return;
+    const minutes = form.querySelector('input')!.valueAsNumber;
+    const permission = target.canWrite && form.querySelector('select')?.value === 'write' ? 'write' : 'read';
     void change(async () => {
       const { record, url } = await api.create(target, minutes, permission);
       if (!dialog.open) return;
@@ -249,6 +249,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
     list.querySelector('form')?.remove();
     const editor = document.createElement('form');
     editor.dataset.canWrite = String(row.canWrite);
+    editor.dataset.writeLimited = String(!!row.writeLimited);
     editor.innerHTML = `${revoke ? `<div class="lm-warning">${row.usedAt ? '将立即终止访客访问。' : '链接将无法再使用。'}此操作无法撤销。</div>` : settings(row.canWrite, row)}
       <div class="lm-actions">
         <button type="button" class="ghost" data-action="cancel">取消</button>
@@ -262,7 +263,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
       const permission = editor.querySelector('select')?.value === 'write' ? 'write' : 'read';
       const changes: { minutes?: number; permission?: LinkRecord['permission'] } = {
         ...(minutes ? { minutes } : {}),
-        ...(permission !== row.permission ? { permission } : {}),
+        ...(permission !== row.permission || row.writeLimited ? { permission } : {}),
       };
       if (!revoke && !minutes && !changes.permission) return editor.remove();
       void change(async () => {
@@ -271,7 +272,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
         if (!dialog.open) return;
         const current = records.get(row.id) ?? row;
         records.set(row.id, revoke ? { ...current, revokedAt: Date.now() } : {
-          ...current, permission: changes.permission ?? current.permission,
+          ...current, permission: changes.permission ?? current.permission, writeLimited: false,
           expiresAt: minutes ? Date.now() + minutes * 60_000 : current.expiresAt,
         });
         editor.remove();
