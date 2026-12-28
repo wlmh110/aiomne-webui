@@ -1,13 +1,29 @@
 import type { AiExplorerHost } from './ai-explorer.js';
+import type { GuestClient, GuestFile } from './link-client.js';
 import { icon } from './icons.js';
 import { isDocument, renderMarkdown, resolveResourcePath, resourceType } from './md.js';
 import {
   canInline, DOWNLOAD_LIMIT, formatSize, INLINE_LIMIT, PREVIEW_LIMIT, ResourceError, ResourceFiles, resourceMessage,
+  prepareGuestFile, type PreparedFile,
 } from './resource-files.js';
 import { imageDataUrl, mountHtmlPreview, mountInteractiveHtml } from './resource-html.js';
 
 type FileButton = HTMLButtonElement;
 const imageSelector = '[data-kind="message.assistant"] button.md-resource[data-resource-inline="true"]';
+
+type GuestPreview = {
+  current(): boolean;
+  closed(): void;
+  markdown(text: string): DocumentFragment;
+};
+type PreviewSource = {
+  label: string;
+  prepare(signal: AbortSignal): Promise<PreparedFile>;
+  closed(): void;
+} & (
+  | { guest: GuestPreview; local?: never }
+  | { guest?: never; local: { host: AiExplorerHost; files: ResourceFiles; code?: string; button?: FileButton } }
+);
 
 /** One conversation, including its timeline repaints and lazy activity blocks. */
 export class ResourceViewer {
@@ -121,8 +137,32 @@ export class ResourceViewer {
   // File-manager paths are already absolute. Do not URL-decode literal % or #.
   openPath(path: string, code?: string, button?: FileButton): void {
     if (this.lifetime.signal.aborted) return;
-    const inline = !!code;
     this.closePreview?.();
+    this.closePreview = ResourceViewer.dialog(path, {
+      label: this.host.machineName(),
+      local: { host: this.host, files: this.files, code, button },
+      prepare: async signal => {
+        const pending = this.inflight.get(path);
+        if (pending) await pending.catch(() => undefined);
+        const info = await this.files.stat(path, signal);
+        return { size: info.size, read: progress => this.files.read(info, DOWNLOAD_LIMIT, signal, progress) };
+      },
+      closed: () => { this.closePreview = undefined; },
+    });
+  }
+
+  /** No paired host or filesystem API is constructed in the guest view. */
+  static openShared(client: Pick<GuestClient, 'file'>, file: GuestFile, guest: GuestPreview): () => void {
+    return ResourceViewer.dialog(file.name, {
+      label: '会话分享', guest, closed: guest.closed,
+      prepare: signal => prepareGuestFile(client, file, signal, guest.current),
+    });
+  }
+
+  private static dialog(path: string, source: PreviewSource): () => void {
+    const { local, guest } = source;
+    const { code, button } = local ?? {};
+    const inline = !!code;
     const controller = new AbortController();
     const { signal } = controller;
     const kind = inline ? 'html' : resourceType(path);
@@ -150,7 +190,7 @@ export class ResourceViewer {
     if (kind === 'file') setCompact(true);
     title.textContent = inline ? '消息中的网页' : name;
     title.title = path;
-    meta.textContent = this.host.machineName();
+    meta.textContent = source.label;
     let release: (() => void) | undefined;
     const close = () => {
       if (signal.aborted) return;
@@ -158,9 +198,8 @@ export class ResourceViewer {
       release?.();
       dialog.close();
       dialog.remove();
-      this.closePreview = undefined;
+      source.closed();
     };
-    this.closePreview = close;
     dialog.querySelector<HTMLButtonElement>('[data-resource-close]')!.onclick = close;
     dialog.onclose = close;
     dialog.onclick = (event) => { if (event.target === dialog) close(); };
@@ -186,7 +225,7 @@ export class ResourceViewer {
       return note;
     };
 
-    const previewHtml = (source: string, size: number) => {
+    const previewHtml = (html: string, size: number) => {
       const controls = document.createElement('div');
       controls.className = 'ai-html-controls';
       controls.innerHTML = `<span role="status"></span>
@@ -199,23 +238,26 @@ export class ResourceViewer {
       let current: AbortController | undefined;
       release = () => current?.abort();
       const show = async (interactive: boolean) => {
+        if (signal.aborted || (guest && !guest.current())) return;
         current?.abort();
         current = new AbortController();
         const mode = current.signal;
         const read = async (file: string) => {
-          const child = await this.files.stat(file, mode);
-          return this.files.read(child, INLINE_LIMIT, mode);
+          if (!local) throw new ResourceError('分享预览不能访问其他文件');
+          const child = await local.files.stat(file, mode);
+          return local.files.read(child, INLINE_LIMIT, mode);
         };
         meta.textContent = formatSize(size) + (interactive ? ' · 交互预览' : ' · 静态预览');
         hint.textContent = !interactive ? '运行后可交互，请仅运行可信网页'
-          : inline ? '离线运行 · 仅限内嵌内容' : '离线运行 · 支持同目录脚本、样式和图片';
+          : inline || guest ? '离线运行 · 仅限内嵌内容' : '离线运行 · 支持同目录脚本、样式和图片';
         run.innerHTML = interactive ? icon('refresh') + '重新运行' : icon('play') + '运行网页';
         stop.hidden = !interactive;
         run.disabled = interactive;
         status(interactive ? '正在准备网页…' : '正在准备静态预览…');
         try {
-          if (interactive) await mountInteractiveHtml(stage, source, path, read, mode);
-          else await mountHtmlPreview(stage, source, path, read, mode);
+          // An empty path disables all sibling resolution, including images.
+          if (interactive) await mountInteractiveHtml(stage, html, guest ? '' : path, read, mode);
+          else await mountHtmlPreview(stage, html, guest ? '' : path, read, mode);
         } catch {
           if (!mode.aborted) status(interactive ? '无法运行此网页，请检查源码或下载后查看' : '无法生成静态预览，可下载源码查看');
         } finally {
@@ -235,18 +277,17 @@ export class ResourceViewer {
       download.onclick = () => saveFile(blob, name);
       if (blob.size <= PREVIEW_LIMIT.html) previewHtml(code, blob.size);
       else status('网页较大，请下载后查看');
-      return;
+      return close;
     }
 
-    const load = async (save = false) => {
+    const load = async (save = false, prepared?: PreparedFile) => {
+      if (signal.aborted || (guest && !guest.current())) return;
       download.disabled = true;
       const note = status('正在读取文件…');
       try {
-        const pending = this.inflight.get(path);
-        if (pending) await pending.catch(() => undefined);
-        const info = await this.files.stat(path, signal);
+        const info = prepared ?? await source.prepare(signal);
         signal.throwIfAborted();
-        meta.textContent = formatSize(info.size) + ' · ' + this.host.machineName();
+        meta.textContent = formatSize(info.size) + ' · ' + source.label;
         if (info.size > DOWNLOAD_LIMIT) {
           setCompact(true);
           status('文件超过 64 MB，请在原设备上打开');
@@ -256,16 +297,26 @@ export class ResourceViewer {
           setCompact(true);
           status(kind === 'file' ? '此格式请下载后查看' : '文件较大，请下载后查看');
           download.disabled = false;
-          download.onclick = () => void load(true);
+          download.onclick = () => void load(true, guest ? info : undefined);
           return;
         }
-        const blob = await this.files.read(info, DOWNLOAD_LIMIT, signal, (bytes) => {
+        const blob = await info.read((bytes) => {
           note.textContent = `正在读取 ${formatSize(bytes)} / ${formatSize(info.size)}`;
         });
         signal.throwIfAborted();
         download.disabled = false;
-        download.onclick = () => saveFile(blob, name);
+        download.onclick = () => {
+          if (!signal.aborted && (!guest || guest.current())) saveFile(blob, name, guest ? signal : undefined);
+        };
         if (save) {
+          // Safari needs the save to run synchronously inside a user gesture.
+          // A large guest transfer may take minutes after the initial tap.
+          if (guest) {
+            setCompact(true);
+            status('文件已就绪，点击下方按钮保存到设备。');
+            download.textContent = '保存文件';
+            return;
+          }
           status('文件已就绪。如未开始下载，请再点一次下载。');
           saveFile(blob, name);
           return;
@@ -276,13 +327,19 @@ export class ResourceViewer {
           pre.textContent = await blob.text();
           signal.throwIfAborted();
           stage.replaceChildren(pre);
-          if (kind === 'markdown') {
+          if (kind === 'markdown' && guest) {
+            const article = document.createElement('article');
+            article.className = 'md-document ev-md open';
+            article.tabIndex = 0;
+            article.append(guest.markdown(pre.textContent));
+            stage.replaceChildren(article);
+          } else if (kind === 'markdown' && local) {
             const toggle = document.createElement('button');
             toggle.type = 'button';
             toggle.className = 'ghost';
             download.before(toggle);
             const fragment = button?.dataset.resource?.split('#')[1];
-            release = mountMarkdownFile(this.host, path, pre, toggle, { fragment });
+            release = mountMarkdownFile(local.host, path, pre, toggle, { fragment });
           }
         } else if (isDocument(kind)) {
           note.textContent = '正在准备文档预览…';
@@ -326,7 +383,8 @@ export class ResourceViewer {
         if (!signal.aborted) status(resourceMessage(e), () => void load(save));
       }
     };
-    void load();
+    void load(!!guest && kind === 'file');
+    return close;
   }
 }
 
@@ -406,12 +464,20 @@ export function mountMarkdownFile(
 }
 
 // Download as opaque bytes. Never navigate to a same-origin HTML/SVG document.
-function saveFile(blob: Blob, name: string): void {
+function saveFile(blob: Blob, name: string, signal?: AbortSignal): void {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob.slice(0, blob.size, 'application/octet-stream'));
   a.download = name;
+  a.rel = 'noopener noreferrer';
+  a.referrerPolicy = 'no-referrer';
   document.body.append(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  const revoke = () => {
+    window.clearTimeout(timer);
+    signal?.removeEventListener('abort', revoke);
+    URL.revokeObjectURL(a.href);
+  };
+  const timer = window.setTimeout(revoke, 30000);
+  signal?.addEventListener('abort', revoke, { once: true });
 }

@@ -1,5 +1,6 @@
 import type { OpMap } from '@aiomne/protocol';
 import type { AiExplorerHost } from './ai-explorer.js';
+import type { GuestClient, GuestFile, GuestFileData } from './link-client.js';
 import { resolveResourcePath, resourceType } from './md.js';
 
 const MiB = 1024 * 1024;
@@ -22,6 +23,12 @@ const types: Record<string, string> = {
 };
 function extension(path: string): string {
   return path.slice(path.lastIndexOf('.') + 1).toLowerCase();
+}
+
+function fileBlob(parts: BlobPart[], name: string): Blob {
+  const ext = extension(name);
+  const type = Object.hasOwn(types, ext) ? types[ext]! : 'application/octet-stream';
+  return new Blob(parts, { type });
 }
 
 // Only auto-fetch explicit raster images within this conversation's project.
@@ -48,6 +55,95 @@ export function resourceMessage(e: unknown): string {
   if (/EACCES|EPERM|denied|forbidden/i.test(String(e))) return '没有权限读取此文件';
   if (/timeout|timed out/i.test(String(e))) return '读取超时，请检查设备连接';
   return '无法读取文件，请检查设备连接和文件权限';
+}
+
+export type PreparedFile = {
+  size: number;
+  read(progress: (bytes: number) => void): Promise<Blob>;
+};
+
+export function validGuestFile(file: GuestFile): boolean {
+  return !!file && typeof file.href === 'string' && !!file.href &&
+    typeof file.ref === 'string' && /^[A-Za-z0-9_-]{22}$/.test(file.ref) &&
+    typeof file.name === 'string' && !!file.name.trim() && !/^\.{1,2}$/.test(file.name) &&
+    !/[\\/:\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(file.name);
+}
+
+/** Only a capability from the current message can reach the guest transport.
+ * There is no machine ID, filesystem operation, resolved path or thumbnail cache. */
+export async function prepareGuestFile(
+  client: Pick<GuestClient, 'file'>, file: GuestFile, signal: AbortSignal, current: () => boolean,
+): Promise<PreparedFile> {
+  const unavailable = '此文件未授权分享或已不可用，请联系分享者';
+  const changed = '文件已更新，请重新打开';
+  if (!validGuestFile(file)) throw new ResourceError(unavailable);
+  const { ref, name } = file;
+  const check = () => {
+    signal.throwIfAborted();
+    if (!current()) throw new ResourceError('分享已失效或连接已断开');
+  };
+  const request = async (offset: number, len: number, version?: string): Promise<GuestFileData> => {
+    check();
+    let part: GuestFileData;
+    try {
+      part = await client.file(ref, offset, len, version);
+    } catch (error) {
+      check();
+      switch ((error as { code?: string })?.code) {
+        case 'unavailable': throw new ResourceError(unavailable);
+        case 'changed': throw new ResourceError(changed);
+        case 'tooLarge': throw new ResourceError('文件超过 64 MB，请联系分享者');
+        default: throw new ResourceError('读取分享文件失败，请检查网络后重试');
+      }
+    }
+    check();
+    if (!part || part.ref !== ref || part.name !== name || part.offset !== offset ||
+        !Number.isSafeInteger(part.size) || part.size < 0 || !Number.isFinite(part.mtimeMs) ||
+        typeof part.version !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(part.version) ||
+        typeof part.data !== 'string' || part.data.length !== 4 * Math.ceil(len / 3)) {
+      throw new ResourceError('分享文件信息不一致或内容不完整，请重试');
+    }
+    return part;
+  };
+  const info = await request(0, 0);
+  if (info.size > DOWNLOAD_LIMIT) throw new ResourceError('文件超过 64 MB，请联系分享者');
+  return {
+    size: info.size,
+    async read(progress) {
+      check();
+      // Keep at most two chunks in flight, leaving room for the chat poll and
+      // any send. Assemble by offset, including when responses arrive reversed.
+      const parts: BlobPart[] = [];
+      let next = 0, done = 0, failed = false;
+      const worker = async () => {
+        try {
+          while (!failed && next < info.size) {
+            const offset = next;
+            const len = Math.min(CHUNK, info.size - offset);
+            next += len;
+            const part = await request(offset, len, info.version);
+            if (failed) return;
+            if (part.version !== info.version || part.size !== info.size || part.mtimeMs !== info.mtimeMs) {
+              throw new ResourceError(changed);
+            }
+            const binary = atob(part.data);
+            if (binary.length !== len) throw new ResourceError('文件内容不完整，请重试');
+            const bytes = new Uint8Array(len);
+            for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
+            parts[offset / CHUNK] = bytes;
+            done += len;
+            progress(done);
+          }
+        } catch (e) {
+          failed = true;
+          throw e;
+        }
+      };
+      await Promise.all([worker(), worker()]);
+      check();
+      return fileBlob(parts, name);
+    },
+  };
 }
 
 /** A reader is scoped to one session on one machine. Never fall back to a different peer. */
@@ -125,10 +221,8 @@ export class ResourceFiles {
     if (size > CHUNK && (await this.stat(path, signal)).mtimeMs !== mtimeMs) {
       throw new ResourceError('读取期间文件已更新，请重试');
     }
-    const ext = extension(path);
-    const type = Object.hasOwn(types, ext) ? types[ext]! : 'application/octet-stream';
-    const blob = new Blob(parts, { type });
-    if (type.startsWith('image/') && size <= INLINE_LIMIT && Number.isFinite(mtimeMs)) {
+    const blob = fileBlob(parts, path);
+    if (blob.type.startsWith('image/') && size <= INLINE_LIMIT && Number.isFinite(mtimeMs)) {
       this.drop(path);
       this.cache.set(path, { blob, mtime: mtimeMs, checked: Date.now() });
       this.cachedBytes += size;

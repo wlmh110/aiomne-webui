@@ -65,6 +65,50 @@
   color: var(--text);
 }
 #link-manager .lm-note, #link-manager .lm-warning { color: var(--dim); font-size: 13px; }
+#link-manager .lm-files {
+  min-width: 0;
+  border: 1px solid var(--line-2);
+  border-radius: 10px;
+  background: var(--bg);
+}
+#link-manager .lm-files summary {
+  cursor: pointer;
+  padding: 11px 12px;
+  font-size: 14px;
+  font-weight: 600;
+  user-select: none;
+}
+#link-manager .lm-files summary span {
+  display: inline-block;
+  margin-inline-start: 8px;
+  color: var(--accent);
+  font-size: 13px;
+  font-weight: 500;
+}
+#link-manager .lm-options { padding: 0 12px 8px; }
+#link-manager .lm-file-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 7px 0; }
+#link-manager .lm-file-actions button { min-height: 34px; padding: 4px 9px; }
+#link-manager .lm-file-list { max-height: min(36dvh, 310px); overflow-y: auto; overscroll-behavior: contain; }
+#link-manager .lm-file-group { font-size: 12px; padding: 7px 0 4px; color: var(--accent); }
+#link-manager .lm-file-list label {
+  grid-template-columns: 20px minmax(0, 1fr);
+  align-items: start;
+  gap: 9px;
+  cursor: pointer;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+}
+#link-manager .lm-file-list input[type=checkbox] {
+  appearance: auto;
+  height: 19px;
+  width: 19px;
+  padding: 0;
+  margin: 1px 0;
+  accent-color: var(--accent);
+}
+#link-manager .lm-file-list bdi { display: block; overflow-wrap: anywhere; }
+#link-manager .lm-file-list bdi.lm-note { font-size: 12px; white-space: pre-wrap; }
+#link-manager .lm-file-list label:has(input:checked) bdi:first-child { color: var(--accent); }
 #link-manager .lm-warning { color: var(--warn); }
 #link-manager form:has(option[value=read]:checked) .lm-warning { display: none; }
 #link-manager #lm-create > .lm-primary { min-height: 44px; margin-top: 4px; }

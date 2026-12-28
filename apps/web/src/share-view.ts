@@ -1,7 +1,9 @@
 import './share-view.css';
-import type { GuestClient, GuestPage, GuestStatus } from './link-client.js';
+import type { GuestClient, GuestFile, GuestPage, GuestStatus } from './link-client.js';
 import { icon } from './icons.js';
-import { renderMarkdownUncached } from './md.js';
+import { renderMarkdownUncached, resourceType } from './md.js';
+import { validGuestFile } from './resource-files.js';
+import { ResourceViewer } from './resource-viewer.js';
 
 type Message = GuestPage['messages'][number];
 const formatting = new Set('P BR H1 H2 H3 H4 H5 H6 STRONG EM DEL UL OL LI BLOCKQUOTE HR SPAN DIV PRE CODE TABLE THEAD TBODY TR TH TD'.split(' '));
@@ -9,23 +11,116 @@ const timestamp = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 
-// Parse in an inert template. A guest can read formatted replies but never
-// receives a clickable link, an attachment control or a live HTML preview.
-function reply(text: string): DocumentFragment {
+function sameFile(a: GuestFile, b: GuestFile): boolean {
+  return a.href === b.href && a.ref === b.ref && a.name === b.name;
+}
+
+function fileButton(file: GuestFile, open: (file: GuestFile) => void, caption?: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'md-resource';
+  const kind = resourceType(file.name);
+  button.dataset.resourceType = kind;
+  const action = kind === 'file' ? '下载' : '预览';
+  button.setAttribute('aria-label', action + ' ' + file.name);
+  const badge = document.createElement('span');
+  badge.className = 'md-resource-kind';
+  badge.textContent = /\.([a-z0-9]{1,10})$/i.exec(file.name)?.[1]?.toUpperCase() || '文件';
+  const label = document.createElement('span');
+  label.className = 'md-resource-label';
+  label.textContent = caption && caption !== file.name ? caption + ' · ' + file.name : file.name;
+  const hint = document.createElement('span');
+  hint.className = 'shared-file-action';
+  hint.textContent = action;
+  button.append(badge, label, hint);
+  // Neither the original machine path nor the capability goes in the DOM.
+  button.onclick = () => open(file);
+  return button;
+}
+
+function directoryTarget(href: string): boolean {
+  if (!/[\\/]$/.test(href)) {
+    if (!/^(?:[a-z]:[\\/]|file:\/|\.?\/(?!\/))/i.test(href)) return false;
+    return /[\\/][^\\/.?#]+$/.test(href);
+  }
+  return /^(?:[a-z]:[\\/]|file:\/)/i.test(href) || !/^(?:[a-z][\w+.-]*:|\/\/|#)/i.test(href);
+}
+
+// The ordinary renderer leaves Windows directory links as literal text.
+// Replace just those text nodes, never interpreting a code block as a grant.
+function replaceDirectories(el: Element, attachment: (href: string, label: string) => HTMLElement): void {
+  if (el.tagName === 'CODE' || el.tagName === 'PRE') return;
+  for (const node of [...el.childNodes]) {
+    if (node.nodeType !== 3) continue;
+    const text = node.textContent ?? '';
+    if (!text.includes('](') || !/[\\/]/.test(text)) continue;
+    const directory = /!?\[((?:\\.|[^\\[\]\n])*)\]\(\s*(?=\S)(?:<([^<>\n]+[\\/])>|((?:[^()\n]|\([^()\n]*\))*[\\/]))\s*(?:(?:"[^"]*"|'[^']*')\s*)?\)/g;
+    let cursor = 0;
+    const parts: (string | HTMLElement)[] = [];
+    for (const match of text.matchAll(directory)) {
+      const href = match[2] ?? match[3]!;
+      if (!directoryTarget(href) || text[match.index - 1] === '\\') continue;
+      parts.push(text.slice(cursor, match.index), attachment(href, match[1]!.replace(/\\([\[\]])/g, '$1')));
+      cursor = match.index + match[0].length;
+    }
+    if (parts.length) node.replaceWith(...parts, text.slice(cursor));
+  }
+}
+
+// Parse in an inert template. Only an exact attachment target granted by this
+// reply becomes a button. A Markdown document has no grants of its own.
+function reply(text: string, files?: GuestFile[], open?: (file: GuestFile) => void): DocumentFragment {
   const template = document.createElement('template');
   template.innerHTML = renderMarkdownUncached(text, text.length);
+  const grants = new Map<string, GuestFile[]>();
+  for (const file of files ?? []) {
+    const group = grants.get(file.href);
+    if (!group) grants.set(file.href, [file]);
+    else if (!group.some(item => item.ref === file.ref)) group.push(file);
+  }
+  const attachment = (href: string, label: string): HTMLElement => {
+    const directory = directoryTarget(href);
+    const title = !label || label === href || /(?:[a-z]:[\\/]|^file:|^[\\/]|[\\/]$)/i.test(label)
+      ? directory ? '分享的文件' : '附件' : label;
+    const items = grants.get(href);
+    if (!open || !items?.length) {
+      const hint = document.createElement('span');
+      hint.className = 'shared-file-denied';
+      hint.textContent = title + (open ? ' · 此文件未获分享授权，请分享者在分享设置中勾选项目外附件' : ' · 分享预览不打开其他文件');
+      return hint;
+    }
+    if (!directory) return fileButton(items[0]!, open, title);
+    // No directory access or prefix lookup. Every child has a separate ref
+    // and the same original Markdown destination, even for a single member.
+    const group = document.createElement('span');
+    group.className = 'shared-directory';
+    const heading = document.createElement('strong');
+    heading.textContent = title;
+    const list = document.createElement('span');
+    list.className = 'md-resources';
+    list.append(...items.map(file => fileButton(file, open)));
+    group.append(heading, list);
+    return group;
+  };
   for (const el of template.content.querySelectorAll('*')) {
     if (el.hasAttribute('data-html-preview')) el.remove();
-    else if (el.hasAttribute('data-resource')) el.replaceWith(`〔附件 · ${el.querySelector('.md-resource-label')?.textContent ?? '文件'}〕`);
-    else if (!formatting.has(el.tagName)) el.replaceWith(el.textContent ?? '');
-    else for (const name of el.getAttributeNames()) {
-      if (name !== 'class' || !/^md-[a-z-]+$/.test(el.className)) el.removeAttribute(name);
+    else if (el.tagName === 'BUTTON' && el.hasAttribute('data-resource')) {
+      const label = el.querySelector('.md-resource-label')?.textContent || '文件';
+      el.replaceWith(attachment(el.getAttribute('data-resource')!, label));
+    } else if (el.tagName === 'A' && directoryTarget(el.getAttribute('href') ?? '')) {
+      el.replaceWith(attachment(el.getAttribute('href')!, el.textContent ?? ''));
+    } else if (!formatting.has(el.tagName)) el.replaceWith(el.textContent ?? '');
+    else {
+      for (const name of el.getAttributeNames()) {
+        if (name !== 'class' || !/^md-[a-z-]+$/.test(el.className)) el.removeAttribute(name);
+      }
+      replaceDirectories(el, attachment);
     }
   }
   return template.content;
 }
 
-function messageRow(message: Message): HTMLElement {
+function messageRow(message: Message, open: (file: GuestFile) => void): HTMLElement {
   const user = message.role === 'user';
   const row = document.createElement('article');
   row.className = user ? 'chat-entry from-me' : 'chat-entry';
@@ -38,10 +133,10 @@ function messageRow(message: Message): HTMLElement {
   const body = document.createElement('div');
   // A single tool-free reply can occupy an entire 512 KiB page. Keep very
   // long replies readable without expanding them into thousands of nodes.
-  const plain = user || message.text.length > 32_768;
+  const plain = user || (message.text.length > 32_768 && !message.files?.length && !message.text.includes(']('));
   body.className = plain ? 'chat-content shared-plain' : 'chat-content ev-md';
   if (plain) body.textContent = message.text;
-  else body.append(reply(message.text));
+  else body.append(reply(message.text, message.files, open));
   row.append(meta, body);
   return row;
 }
@@ -88,19 +183,21 @@ export function mountShareView(root: HTMLElement, client: GuestClient): () => vo
   const older = find<HTMLButtonElement>('.shared-older'), bottom = find('.shared-bottom');
   const bar = find('.shared-status'), notice = find('[role="status"]'), retry = find<HTMLButtonElement>('.shared-retry');
   const form = find('form'), draft = find<HTMLTextAreaElement>('textarea'), submit = find<HTMLButtonElement>('.shared-send');
-  const seen = new Map<string, { message: Message; node: HTMLElement }>();
+  const seen = new Map<string, { message: Message; node: HTMLElement; end?: number; stale?: boolean }>();
   const listeners = new AbortController();
   const { signal } = listeners;
   let status = { ...client.status };
   let poll = 0, expiry = 0, before: number | undefined;
   let loaded = false, reading = false, running = false, canSend = false, sending = false;
   let readFailed = false, sendFailed = false, follow = true, reread = false;
+  let preview: { key: string; file: GuestFile; close: () => void } | undefined;
   const online = () => status.state === 'online' && navigator.onLine;
   const writable = () => status.permission === 'write' && online() && canSend && !reading && !sending && !readFailed;
 
   function release() {
     if (signal.aborted) return;
     listeners.abort();
+    preview?.close();
     resize.disconnect();
     window.clearTimeout(poll);
     window.clearTimeout(expiry);
@@ -162,20 +259,67 @@ export function mountShareView(root: HTMLElement, client: GuestClient): () => vo
     bottom.hidden = true;
   }
 
-  function updatePage(page: GuestPage, history: boolean) {
+  function openFile(key: string, file: GuestFile) {
+    const current = () => active() && online() &&
+      !seen.get(key)?.stale && !!seen.get(key)?.message.files?.some(item => sameFile(file, item));
+    if (!current()) return;
+    preview?.close();
+    const close = ResourceViewer.openShared(client, file, {
+      current, markdown: text => reply(text), closed: () => { preview = undefined; },
+    });
+    preview = { key, file, close };
+  }
+
+  // Recheck the latest page immediately. Older pages remain in place and can
+  // be revalidated on demand without refetching the whole conversation.
+  function invalidateAttachments() {
+    preview?.close();
+    for (const row of seen.values()) {
+      if (row.stale || row.message.role !== 'assistant') continue;
+      const controls = row.node.querySelectorAll('.shared-directory, .md-resource, .shared-file-denied');
+      if (!row.message.files?.length && !controls.length) continue;
+      row.stale = true;
+      for (const control of controls) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'shared-retry';
+        button.textContent = '附件授权已更新，点击刷新';
+        button.onclick = async () => {
+          if (!row.stale || !active() || !online()) return;
+          button.disabled = true;
+          const revision = status.attachmentsRevision;
+          try {
+            const page = await client.read(row.end);
+            if (active() && online() && status.attachmentsRevision === revision) updatePage(page, false, true);
+          } catch { /* Keep the refresh action available on transient errors. */ }
+          finally { button.disabled = false; }
+        };
+        control.replaceWith(button);
+      }
+    }
+  }
+
+  function updatePage(page: GuestPage, history: boolean, recheck = false) {
     const anchor = history ? rows.firstElementChild : null;
     const top = anchor?.getBoundingClientRect().top ?? 0;
     const additions = document.createDocumentFragment();
-    page.messages.forEach((message, index) => {
+    page.messages.forEach((input, index) => {
+      const files = input.role === 'assistant' && Array.isArray(input.files) ? input.files.filter(validGuestFile) : [];
+      const message = { ...input, files };
       if (!['user', 'assistant'].includes(message.role) || typeof message.text !== 'string') return;
       const key = message.key ?? `offset-${(page.before ?? 0) + index}`;
       const prior = seen.get(key);
-      if (prior && prior.message.role === message.role && prior.message.text === message.text && prior.message.ts === message.ts) return;
-      const node = messageRow(message);
+      if (recheck && !prior?.stale) return;
+      const oldFiles = prior?.message.files ?? [];
+      if (prior && !prior.stale && prior.message.role === message.role && prior.message.text === message.text && prior.message.ts === message.ts &&
+          files.length === oldFiles.length && files.every((file, i) => sameFile(file, oldFiles[i]!))) return;
+      if (preview?.key === key && !files.some(file => sameFile(file, preview!.file))) preview.close();
+      const node = messageRow(message, file => openFile(key, file));
       if (prior) prior.node.replaceWith(node);
       else additions.append(node);
-      seen.set(key, { message, node });
+      seen.set(key, { message, node, end: page.end });
     });
+    if (recheck) return;
     if (history) rows.prepend(additions);
     else rows.append(additions);
     if (!loaded || history) before = page.before;
@@ -246,16 +390,21 @@ export function mountShareView(root: HTMLElement, client: GuestClient): () => vo
   function resume() {
     window.clearTimeout(poll);
     if (!active()) return;
-    if (!online()) canSend = false;
+    if (!online()) {
+      canSend = false;
+      preview?.close();
+    }
     if (reading) reread = true;
     refreshControls();
     void read();
   }
 
   function change(next: GuestStatus) {
-    const refresh = status.state !== next.state || status.permission !== next.permission;
+    const changed = (status.attachmentsRevision ?? 0) !== (next.attachmentsRevision ?? 0);
+    const refresh = changed || status.state !== next.state || status.permission !== next.permission;
     status = { ...next };
     if (!active()) return;
+    if (changed) invalidateAttachments();
     title.textContent = status.title || '共享会话';
     const write = status.permission === 'write';
     permission.innerHTML = write ? `${icon('edit', 14)} 可读写` : `${icon('lock', 14)} 只读`;
@@ -310,6 +459,7 @@ export function mountShareView(root: HTMLElement, client: GuestClient): () => vo
     }
   }, { signal });
   document.addEventListener('visibilitychange', resume, { signal });
+  window.addEventListener('pagehide', () => preview?.close(), { signal });
   window.addEventListener('pageshow', event => { if (event.persisted) resume(); }, { signal });
   window.addEventListener('online', resume, { signal });
   window.addEventListener('offline', resume, { signal });

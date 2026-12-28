@@ -1,7 +1,7 @@
 import './link-manager.css';
 import { clientName, esc } from './ai-format.js';
 import { icon } from './icons.js';
-import type { LinkManagerApi, LinkRecord, ShareTarget } from './link-client.js';
+import { MAX_EXTRA_FILES, type LinkChanges, type LinkManagerApi, type LinkRecord, type ShareTarget } from './link-client.js';
 
 const date = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
@@ -19,6 +19,98 @@ function state(row: LinkRecord): string {
 
 function description(row: LinkRecord): string {
   return `会话分享 · ${row.permission === 'write' ? '读写' : '只读'}`;
+}
+
+const shareNotice = '访客可查看本会话已有和后续的对话，预览、下载助手明确链接的项目内附件。项目外文件和目录链接下的文件需手动勾选。到期或撤销后，访客仍保留已下载的副本。';
+
+/** Keep the picker independent of the list poll and the ordinary share form.
+ * Until a user changes a selection, edits must leave the encrypted grant intact. */
+function attachmentPicker(form: HTMLFormElement, api: LinkManagerApi, target: ShareTarget | string) {
+  form.querySelector('.lm-files')?.remove();
+  const panel = document.createElement('details');
+  panel.className = 'lm-files';
+  panel.innerHTML = `<summary>项目外附件与目录文件<span role="status">正在检查…</span></summary><div class="lm-options"></div>`;
+  form.insertBefore(panel, form.querySelector(':scope > .lm-actions, :scope > .lm-primary'));
+  const count = panel.querySelector('span')!;
+  const body = panel.querySelector<HTMLElement>('.lm-options')!;
+  let changes: LinkChanges = {};
+  const editing = typeof target === 'string';
+  async function load() {
+    count.textContent = '正在检查…';
+    body.replaceChildren();
+    let options;
+    try { options = await api.attachments(target); }
+    catch {
+      count.textContent = '暂时无法读取';
+      body.innerHTML = `<div class="lm-note">${editing ? '原有附件授权保持不变。' : '暂时无法添加项目外附件。'}</div><button class="ghost" type="button">重试</button>`;
+      body.querySelector('button')!.onclick = () => void load();
+      return;
+    }
+    if (!panel.isConnected) return;
+    const { files, selected, state, limited } = options;
+    if (!selected.length && !files.length && !limited && state === 'ready') {
+      panel.hidden = true;
+      return;
+    }
+    const known = new Set(files.map(f => f.id));
+    const missing = selected.filter(id => !known.has(id));
+    const rows = [...files, ...missing.map(id => ({
+      id, group: '原有授权', name: '暂时无法核对文件路径', path: '附件编号 ' + id.slice(0, 10),
+    }))];
+    const original = new Set(selected);
+    const groups = new Map<string, typeof rows>();
+    for (const file of rows) {
+      const group = file.group || '';
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group)!.push(file);
+    }
+    body.innerHTML = `
+      ${state === 'unsupported' ? '<div class="lm-note">请升级会话所在电脑的 AIOmne 客户端，再重新打开分享设置。</div>' : ''}
+      ${state === 'unavailable' ? '<div class="lm-note">暂时无法从电脑获取候选文件，请确认电脑在线后重试。</div>' : ''}
+      ${limited ? '<div class="lm-note">仅列出部分候选。检查最近 500 条助手消息，最多 8 个目录，每个目录最多 64 个文件。若找不到，请让助手在新回复中直接链接该文件。</div>' : ''}
+      ${files.length ? `<div class="lm-note">请核对路径。访客可预览和下载勾选的文件，最多 ${MAX_EXTRA_FILES} 个。文件更新后需重新勾选。</div>` : ''}
+      ${missing.length ? '<div class="lm-note">部分原有授权暂时无法核对。取消勾选可撤销这些授权。</div>' : ''}
+      <div class="lm-file-actions">
+        ${files.length ? '<button type="button" class="ghost lm-select-all">全选</button>' : ''}
+        ${rows.length ? '<button type="button" class="ghost lm-clear-files">取消全选</button>' : ''}
+        ${state === 'unavailable' ? '<button type="button" class="ghost lm-retry-files">重试</button>' : ''}
+      </div>
+      <div class="lm-file-list">${Array.from(groups, ([group, items]) =>
+        (group ? `<div class="lm-file-group">${esc(group)}</div>` : '') + items.map(f => `
+          <label><input type="checkbox" value="${esc(f.id)}" ${original.has(f.id) ? 'checked' : ''}>
+            <span><bdi>${esc(f.name)}</bdi><bdi dir="ltr" class="lm-note">${esc(f.path)}</bdi></span>
+          </label>`).join('')).join('')}</div>`;
+    const inputs = Array.from(body.querySelectorAll<HTMLInputElement>('input[type=checkbox]'));
+    const all = body.querySelector<HTMLButtonElement>('.lm-select-all');
+    const clear = body.querySelector<HTMLButtonElement>('.lm-clear-files');
+    const retry = body.querySelector<HTMLButtonElement>('.lm-retry-files');
+    function sync() {
+      const ids = inputs.filter(el => el.checked).map(el => el.value);
+      const unchanged = ids.length === original.size && ids.every(id => original.has(id));
+      changes = unchanged ? {} : { extraFiles: ids, previousExtraFiles: selected };
+      count.textContent = ids.length ? `已选 ${ids.length} / ${rows.length}`
+        : original.size ? '保存后移除' : files.length ? `可选 ${files.length} 个` : limited ? '仅检查了部分内容'
+        : state === 'unsupported' ? '需升级客户端' : '暂时无法读取';
+      for (const input of inputs) input.disabled = !input.checked && ids.length >= MAX_EXTRA_FILES;
+      if (all) all.disabled = files.length + inputs.filter(el => el.checked && !known.has(el.value)).length > MAX_EXTRA_FILES ||
+        inputs.every(el => el.checked || !known.has(el.value));
+      if (clear) clear.disabled = !ids.length;
+      if (retry) retry.disabled = changes.extraFiles !== undefined;
+    }
+    for (const input of inputs) input.onchange = sync;
+    if (all) all.onclick = () => {
+      for (const input of inputs) if (known.has(input.value)) input.checked = true;
+      sync();
+    };
+    if (clear) clear.onclick = () => {
+      for (const input of inputs) input.checked = false;
+      sync();
+    };
+    if (retry) retry.onclick = () => void load();
+    sync();
+  }
+  void load();
+  return () => changes;
 }
 
 function settings(canWrite: boolean, editing?: LinkRecord): string {
@@ -49,7 +141,7 @@ function renderRow(row: LinkRecord): string {
     ${row.writeLimited && active(row) ? '<div class="lm-warning">当前受设备权限或电脑状态限制。恢复后访客可再次发送消息，若要保持只读，请修改权限并保存。</div>' : ''}
     <div class="lm-note">${row.revokedAt ? date.format(row.revokedAt) + ' 已撤销' : date.format(row.expiresAt) + ' 到期'}</div>
     ${active(row) ? `<div class="lm-actions">
-      <button class="ghost" data-action="edit">${icon('edit')}修改时间和权限</button>
+      <button class="ghost" data-action="edit">${icon('edit')}修改时间、权限和附件</button>
       <button class="ghost danger" data-action="revoke">立即失效</button>
     </div>` : ''}`;
 }
@@ -80,7 +172,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
       <fieldset>
         <form id="lm-create">
           ${target ? `<strong>${esc(clientName(target.provider))} · ${esc(target.title || '未命名会话')}</strong>
-            <div class="lm-note">访客可以查看本会话已有和后续的对话文字。请先检查是否包含敏感信息。链接只能领取一次，到期后访客将失去访问权。</div>
+            <div class="lm-note">${shareNotice}分享前请检查敏感信息。链接只能领取一次。</div>
             ${settings(target.canWrite)}
             <button class="lm-primary" type="submit">生成一次性分享链接</button>`
             : `<div class="lm-note">打开会话，点标题旁的分享按钮即可生成限时链接。如需配对自己的设备，请在电脑的 AIOmne 客户端操作。</div>`}
@@ -108,14 +200,16 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
   let revision = 0;
   let fetching = false;
   let expiry: number | undefined;
+  let createFiles = target ? attachmentPicker(form, api, target) : undefined;
 
-  const clearResult = () => {
+  const clearResult = (restart = true) => {
     issued = undefined;
     const input = result.querySelector('input');
     if (input) input.value = '';
     result.replaceChildren();
     result.hidden = true;
     form.hidden = false;
+    if (restart && target && !createFiles) createFiles = attachmentPicker(form, api, target);
   };
 
   function showResult(row: LinkRecord, url: string) {
@@ -164,8 +258,8 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
       status.textContent = current?.usedAt ? '链接已领取，不能再次使用。' : '此链接已失效。';
     } else if (current) {
       result.querySelector('.lm-note')!.textContent = `${description(current)} · ${date.format(current.expiresAt)} 到期`;
-      result.querySelector('.lm-warning')!.textContent = current.permission === 'write'
-        ? '访客可查看会话原文、向本机 AI 下指令，可能修改文件。' : '访客可查看此会话的原文。';
+      result.querySelector('.lm-warning')!.textContent = shareNotice + (current.permission === 'write'
+        ? '访客还可向本机 AI 下指令，可能修改文件。' : '');
     }
     const items = new Map(Array.from(list.children as HTMLCollectionOf<HTMLElement>, el => [el.dataset.id, el]));
     let index = 0;
@@ -232,15 +326,18 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
   form.onsubmit = event => {
     event.preventDefault();
     if (!target) return;
-    const minutes = form.querySelector('input')!.valueAsNumber;
+    const minutes = form.querySelector<HTMLInputElement>('input[name=minutes]')!.valueAsNumber;
     const permission = target.canWrite && form.querySelector('select')?.value === 'write' ? 'write' : 'read';
     void change(async () => {
-      const { record, url } = await api.create(target, minutes, permission);
+      const { record, url } = await api.create(target, minutes, permission, createFiles?.().extraFiles);
       if (!dialog.open) return;
       records.set(record.id, record);
       status.textContent = '';
       fetchStatus.textContent = '';
       showResult(record, url);
+      // New links always start with no external files selected.
+      form.querySelector('.lm-files')?.remove();
+      createFiles = undefined;
       reconcile();
     });
   };
@@ -256,16 +353,18 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
         <button type="submit" class="${revoke ? 'ghost danger' : 'lm-primary'}">${revoke ? '确认失效' : '保存'}</button>
       </div>`;
     item.append(editor);
+    const editFiles = revoke ? undefined : attachmentPicker(editor, api, row.id);
     editor.scrollIntoView({ block: 'nearest' });
     editor.onsubmit = event => {
       event.preventDefault();
-      const minutes = editor.querySelector('input')?.valueAsNumber;
+      const minutes = editor.querySelector<HTMLInputElement>('input[name=minutes]')?.valueAsNumber;
       const permission = editor.querySelector('select')?.value === 'write' ? 'write' : 'read';
-      const changes: { minutes?: number; permission?: LinkRecord['permission'] } = {
+      const changes: LinkChanges = {
+        ...editFiles?.(),
         ...(minutes ? { minutes } : {}),
         ...(permission !== row.permission || row.writeLimited ? { permission } : {}),
       };
-      if (!revoke && !minutes && !changes.permission) return editor.remove();
+      if (!revoke && !minutes && !changes.permission && changes.extraFiles === undefined) return editor.remove();
       void change(async () => {
         if (revoke) await api.revoke(row.id);
         else await api.update(row.id, changes);
@@ -305,7 +404,7 @@ export function openLinkManager(api: LinkManagerApi, target?: ShareTarget): () =
     window.clearTimeout(expiry);
     document.removeEventListener('visibilitychange', visible);
     window.removeEventListener('pagehide', close);
-    clearResult();
+    clearResult(false);
     dialog.close();
     dialog.remove();
   }
