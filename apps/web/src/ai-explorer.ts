@@ -10,7 +10,7 @@
 // subscription, composer) and renders two regions the parent shell re-mounts on
 // tab/host changes: `render()` builds the pane HTML from state and `wire()`
 // attaches handlers on the freshly mounted DOM.
-import { AI_EVENT_KINDS } from '@aiomne/protocol';
+import { AI_EVENT_KINDS, dshModelRoute } from '@aiomne/protocol';
 import type {
   AgentMode,
   AiAnswerData,
@@ -25,6 +25,8 @@ import type {
   AiForkData,
   AiInterruptData,
   AiNewData,
+  AiModelsData,
+  AiSetModelData,
   AiPendingApproval,
   AiPendingQuestion,
   AiQuestion,
@@ -47,6 +49,7 @@ import type {
 } from '@aiomne/protocol';
 import type { CallProgress, Subscription } from '@aiomne/client';
 import { icon } from './icons.js';
+import { modelLabel, showModelPicker, type ModelChoice, type ModelTarget } from './model-picker.js';
 import { renderMarkdown } from './md.js';
 import { ResourceViewer } from './resource-viewer.js';
 import { TimelineScroll } from './timeline-scroll.js';
@@ -147,8 +150,18 @@ const PAGE_SIZE = 500;
 const PHONE_TAIL_SIZE = 80;
 const RETRY_TAIL_SIZE = 40;
 const READ_RETRY_AFTER_MS = 5_000;
+interface StatusRead {
+  sel: NonNullable<ExplorerState['sel']>;
+  read: number;
+  page: Promise<AiSessionDetail>;
+  applying: boolean;
+  validateCache: boolean;
+}
+
 interface SessionRead {
   started: number;
+  /** Read-only preview. No watch, queue, read receipts or controls until the full page arrives. */
+  preview?: AiEvent[];
   ended?: number;
   notFound?: boolean;
   phase: 'preparing' | CallProgress | 'render';
@@ -408,6 +421,7 @@ interface QuestionCard {
   index: number;
   fields: { choice?: number; text: string }[];
   busy: boolean;
+  skipping?: boolean;
   error: string;
 }
 
@@ -435,7 +449,8 @@ const IMAGE_QUEUE_UNAVAILABLE = '当前连接不支持图片排队，请配上�
 
 function queuePreview(item: AiQueuedItem, limit: number): string {
   const images = item.images && item.images > 0 ? `${item.images} 张图片` : '';
-  return clip([images, item.text].filter(Boolean).join(' · ') || '消息内容暂不可用', limit);
+  const choice = item.model || item.effort ? modelLabel(item) : '';
+  return clip([choice, images, item.text].filter(Boolean).join(' · ') || '消息内容暂不可用', limit);
 }
 
 function isWaiting(item: AiQueuedItem): boolean {
@@ -631,6 +646,7 @@ interface ExplorerState {
   newName: string;
   newParent: string;
   newProvider: string;
+  newModel: ModelChoice;
   newCwd: string;
   newText: string;
   newBusy: boolean;
@@ -745,6 +761,7 @@ function freshState(): ExplorerState {
     newName: '',
     newParent: '',
     newProvider: '',
+    newModel: {},
     newCwd: '',
     newText: '',
     newBusy: false,
@@ -869,6 +886,8 @@ export class AiExplorer {
   private settingsRead = 0;
   private codexSettings: AiCodexApprovalSettings = {};
   private settingsEditor?: ReturnType<typeof showApprovalEditor>;
+  private modelEditor?: ReturnType<typeof showModelPicker>;
+  private modelRead = 0;
   private approvalMarkup = new WeakMap<HTMLElement, string>();
   /** The desktop belongs to a computer, independent of the open conversation. */
   private desktopAttempt?: { machine: string; pending: boolean; message: string; connected?: boolean; read: number };
@@ -894,7 +913,7 @@ export class AiExplorer {
   /** Light poll of the open session's summary so its status cannot go stale. */
   private statusPoll: number | undefined;
   /** One poll per selection. A send invalidates any older in-flight snapshot. */
-  private statusRequest?: { sel: ExplorerState['sel'] };
+  private statusRequest?: StatusRead;
   /** One-shot timer that pulls the transcript right after a send. */
   private catchUpTimer: number | undefined;
   /** Guard so overlapping catch-up triggers cannot fetch the same page twice. */
@@ -967,6 +986,7 @@ export class AiExplorer {
     this.closedTurns.clear();
     this.desktopAttempt = undefined;
     this.settingsEditor?.close();
+    this.modelEditor?.close();
     this.codexSettings = {};
     this.queueEditor?.close();
     this.voice.cancel();
@@ -999,6 +1019,7 @@ export class AiExplorer {
   deactivate(reason?: 'disconnect'): void {
     this.watchSuspended = true;
     this.settingsEditor?.close();
+    this.modelEditor?.close();
     this.queueEditor?.close();
     if (reason === 'disconnect') {
       this.desktopAttempt = undefined;
@@ -1032,6 +1053,7 @@ export class AiExplorer {
     if (on && list) this.listScrollTop = list.scrollTop;
     if (!on && this.isReadingDetail()) this.markSeen(this.st.detail?.summary);
     if (!on) this.settingsEditor?.close();
+    if (!on) this.modelEditor?.close();
     if (!on) this.queueEditor?.close();
     if (!on) this.voice.cancel();
     if (!on) this.timelineScroll.capture();
@@ -1142,7 +1164,7 @@ export class AiExplorer {
       // Keep retrying after a failure: the agent classifies every transcript on
       // its first call, so a cold agent can exceed the deadline once and the
       // list must recover by itself (loadSessions clears listError on entry).
-      if (this.st.listLoading) return;
+      if (this.st.listLoading || this.st.detailLoading) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void this.loadSessions(true);
     }, SESSION_POLL_MS);
@@ -1199,18 +1221,30 @@ export class AiExplorer {
     return changed;
   }
 
+  /** A chat count and a status poll use exactly the same one-event read.
+   * Keep the clock of the original request so a later approval or question
+   * stays authoritative even when the count probe was started first. */
+  private readStatus(sel: StatusRead['sel']): StatusRead {
+    if (this.statusRequest?.sel === sel) return this.statusRequest;
+    const read = ++this.snapshotClock;
+    const page = this.host.call<AiSessionDetail>(
+      'ai.session',
+      { provider: sel.provider, id: sel.id, offset: 0, limit: 1, withRaw: false, kinds: this.activeKinds() },
+      20_000,
+    );
+    return this.statusRequest = { sel, read, page, applying: false, validateCache: false };
+  }
+
   private async refreshSelectedStatus(validateCache = false): Promise<void> {
     const sel = this.st.sel;
-    if (!sel || this.st.busyOp || this.st.detailLoading || this.sessionRead?.notFound || this.statusRequest?.sel === sel) return;
-    const request = { sel };
-    const read = ++this.snapshotClock;
-    this.statusRequest = request;
+    if (!sel || this.st.busyOp || this.st.detailLoading || this.sessionRead?.notFound) return;
+    const request = this.readStatus(sel);
+    request.validateCache ||= validateCache;
+    if (request.applying) return;
+    request.applying = true;
+    const { read } = request;
     try {
-      const detail = await this.host.call<AiSessionDetail>(
-        'ai.session',
-        { provider: sel.provider, id: sel.id, offset: 0, limit: 1, withRaw: false, kinds: this.activeKinds() },
-        20_000,
-      );
+      const detail = await request.page;
       if (this.st.sel !== sel || request !== this.statusRequest) return;
       const summary = detail?.summary;
       if (!summary) return;
@@ -1223,7 +1257,7 @@ export class AiExplorer {
       // A native client can replace a transcript without increasing its length.
       const turnChanged = old?.steerTarget !== summary.steerTarget || old?.activeTurnId !== summary.activeTurnId ||
         desktopWasConnected !== summary.desktopApprovalsConnected;
-      const replaced = validateCache && old && (detail.total < this.st.nextOffset ||
+      const replaced = request.validateCache && old && (detail.total < this.st.nextOffset ||
         (detail.total === this.st.nextOffset && (old.updatedAt !== summary.updatedAt || old.events !== summary.events ||
           old.lastTurnEndedAt !== summary.lastTurnEndedAt || old.lastTurnStatus !== summary.lastTurnStatus)));
       const wasQueued = this.st.runState === 'queued' || this.st.queue.length > 0;
@@ -1394,6 +1428,20 @@ export class AiExplorer {
     }, delayMs);
   }
 
+  private async transcriptTotal(sel: StatusRead['sel']): Promise<number> {
+    // Detail mode requests raw events. Reads during a write cannot serve a
+    // subsequent status check that confirms its outcome.
+    if (this.st.view !== 'conversation' || this.st.busyOp) {
+      return (await this.callSession(sel.provider, sel.id, 0, 1)).total;
+    }
+    const request = this.readStatus(sel);
+    try {
+      return (await request.page).total;
+    } finally {
+      if (!request.applying && this.statusRequest === request) this.statusRequest = undefined;
+    }
+  }
+
   /**
    * Append the events the provider wrote since our last page. The provider is the
    * only source of truth for the user's message and the reply — without this the
@@ -1412,7 +1460,7 @@ export class AiExplorer {
       !this.st.detailLoading && !this.st.newOpen && !this.st.detailError && !this.watchSuspended;
     let appended = 0;
     try {
-      const total = knownTotal ?? (await this.callSession(sel.provider, sel.id, 0, 1)).total;
+      const total = knownTotal ?? await this.transcriptTotal(sel);
       if (!current() || this.st.eventsLoading) return;
       if (total > this.st.nextOffset) {
         const before = this.st.events.length;
@@ -1786,11 +1834,13 @@ export class AiExplorer {
    * throttled, so pull the session index and the open session's status/transcript
    * immediately instead of waiting for the next poll tick.
    */
-  refreshNow(): void {
+  refreshNow(source: 'explicit' | 'foreground' = 'explicit'): void {
     this.timelineScroll.visible();
     if (!this.host.agent() || !this.host.hasCap('ai')) return;
-    void this.loadSessions(true);
-    if (!this.st.sel || this.st.detailLoading || this.st.eventsLoading) return;
+    // An index read already in flight serves a foreground event too. Explicit
+    // refreshes, filter changes and writes can still queue a fresh index.
+    if (source !== 'foreground' || !this.st.listLoading) void this.loadSessions(true);
+    if (!this.st.sel || this.st.newOpen || this.st.detailLoading || this.st.eventsLoading) return;
     this.attachWatchIfLive();
     void this.refreshSelectedStatus(true);
   }
@@ -2534,7 +2584,7 @@ export class AiExplorer {
       this.stopReadTimer();
       return;
     }
-    const text = READ_PHASES[read.phase];
+    const text = read.preview ? '正在同步历史和会话状态' : READ_PHASES[read.phase];
     if (phase.textContent !== text) phase.textContent = text;
     const info = document.getElementById('ai-read-info');
     if (info) info.textContent = this.readInfo();
@@ -2555,6 +2605,20 @@ export class AiExplorer {
       const error = this.st.detailError;
       const read = this.sessionRead;
       const hideRetry = !error && (!read || Date.now() - read.started < READ_RETRY_AFTER_MS);
+      if (read?.preview?.length && !read.notFound) {
+        return `<div class="ai-preview-head">
+          ${back}<strong class="truncate">${esc(summary?.title || 'Codex 会话')}</strong>
+          <button class="ghost" id="ai-detail-retry"${hideRetry ? ' hidden' : ''}>重新读取</button>
+        </div>
+        <div class="ai-preview-body ai-timeline">
+          <div>${read.preview.map(ev => this.chatMessageHtml(ev, -1, ev.control?.phase === 'commentary')).join('')}</div>
+        </div>
+        <div class="ai-preview-foot" role="status">
+          ${error ? `<span class="err-text">仅显示最新消息 · ${esc(error)}</span>` :
+            '<span id="ai-read-phase">正在同步历史和会话状态</span>'}
+          <span id="ai-read-info">${esc(this.readInfo())}</span>
+        </div>`;
+      }
       return `<div class="ai-empty empty-state ai-reading">
         <strong>${error ? '无法读取' : '正在读取'} ${esc(clientName(sel.provider))} 会话</strong>
         ${error ? `<div class="err-text" role="alert">${esc(error)}</div>` : ''}
@@ -2589,8 +2653,8 @@ export class AiExplorer {
         <div class="session-path">
           ${providerBadge(s.provider)}
           <span class="truncate" id="ai-project-name" title="${esc(s.cwd)}">${esc(s.projectName || workspaceName(s.cwd))}</span>
-          ${s.model ? `<span class="truncate">${esc(s.model)}</span>` : ''}
-          <span class="truncate">${esc(this.host.machineName())}</span>
+          <span id="ai-session-model">${this.modelButtonHtml(s)}</span>
+          <span class="truncate session-machine">${esc(this.host.machineName())}</span>
           ${s.provider === 'codex' ? `<button type="button" id="ai-approval-settings" class="ghost sm" aria-haspopup="dialog"
             title="查看或修改本会话的审批设置">${icon('settings', 15)}<span>${approvalMode(this.codexSettings).label}</span></button>` : ''}
         </div>
@@ -2623,7 +2687,7 @@ export class AiExplorer {
       }
       cards.push(old);
       const sameQuestions = JSON.stringify(old.request.questions) === JSON.stringify(request.questions);
-      if (sameQuestions && old.request.mode === request.mode) continue;
+      if (sameQuestions && old.request.mode === request.mode && old.request.canSkip === request.canSkip) continue;
       // Desktop can answer one question at a time. Keep the other drafts only
       // for unchanged prompts and choices, along with any in-flight submit.
       edited = true;
@@ -2668,6 +2732,13 @@ export class AiExplorer {
     return '';
   }
 
+  private canSkipQuestion(card: QuestionCard): boolean {
+    if (this.st.sel?.provider !== 'codex' || card.request.canSkip !== true || this.questionGate(card)) return false;
+    const agent = this.host.agent?.();
+    const caps = agent?.caps as Record<string, unknown> | undefined;
+    return !!agent && agent.id === this.host.selectedAgentId?.() && caps?.['ai.skipQuestion'] === 1;
+  }
+
   private questionsHtml(): string {
     const card = this.currentQuestion();
     if (!card) return '';
@@ -2679,7 +2750,8 @@ export class AiExplorer {
     const gate = this.questionGate(card);
     const disabled = gate || busy ? 'disabled' : '';
     const heading = `<div class="ai-question-head">
-      <button type="button" data-question-toggle aria-expanded="${!this.st.questionsCollapsed}" aria-controls="ai-question-content">
+      <button type="button" data-question-toggle aria-expanded="${!this.st.questionsCollapsed}" aria-controls="ai-question-content"
+        title="${this.st.questionsCollapsed ? '展开提问' : '收起提问，稍后回答'}">
         ${icon('chevron', 15)}<strong>${esc(clientName(this.st.sel?.provider ?? 'AI'))} 待回答</strong>
         <span>${index + 1} / ${total}</span>
       </button>
@@ -2699,7 +2771,9 @@ export class AiExplorer {
     const allowText = !options.length || q.isOther;
     const prompt = options.length ? '输入其他回答' : '输入你的回答';
     const input = `data-question-text aria-label="${prompt}" placeholder="${prompt}" ${disabled}`;
-    const submitLabel = request.mode === 'queue' ? '排队提交答案（下一轮）' : '提交答案';
+    const canSkip = this.canSkipQuestion(card);
+    const localSkip = canSkip && (request.mode === 'queue' || request.mode === 'steer');
+    const submitLabel = request.mode === 'queue' ? (canSkip ? '排队回答' : '排队提交答案（下一轮）') : '提交答案';
     const last = index === total - 1;
     const valid = last ? request.questions.every((_, i) => questionAnswer(card, i).trim()) : questionAnswer(card, index).trim();
     const note = gate || (request.mode === 'queue' ? '回答会排在下一轮发送，不会打断当前任务。'
@@ -2712,13 +2786,15 @@ export class AiExplorer {
         ${options.length && q.isOther && !gate ? choice(-1, '其他') : ''}
         ${allowText && !gate ? (q.isSecret ? `<input type="password" autocomplete="off" ${input}>` :
           voiceField('ai-question-text', `<textarea id="ai-question-text" rows="2" ${input}>${esc(field.text)}</textarea>`, busy, this.voice.available)) : ''}
-        ${note ? `<div class="ai-question-desc">${esc(note)}</div>` : ''}
+        ${note ? `<div class="ai-question-desc">${esc(note)}${localSkip ? '跳过仅在 AIOmne 中隐藏提问，不会发送消息。' : ''}</div>` : ''}
         ${card.error ? `<div class="err-text" role="alert">${esc(card.error)}</div>` : ''}
       </div>
       <div class="ai-question-actions">
+        ${canSkip ? `<button type="button" class="ghost" data-question-skip ${busy ? 'disabled' : ''}
+          title="不提交回答，跳过${total > 1 ? '本组全部 ' + total + ' 个问题' : '这个问题'}">${card.skipping ? '跳过中…' : total > 1 ? '跳过本组' : '跳过'}</button>` : ''}
         ${index ? `<button type="button" class="ghost" data-question-prev ${busy ? 'disabled' : ''}>上一题</button>` : ''}
         ${!last ? `<button type="button" class="ghost primary" data-question-next ${busy || (!gate && !valid) ? 'disabled' : ''}>下一题</button>`
-          : gate ? '' : `<button type="button" class="ghost primary" data-question-submit ${busy || !valid ? 'disabled' : ''}>${busy ? '提交中…' : submitLabel}</button>`}
+          : gate ? '' : `<button type="button" class="ghost primary" data-question-submit ${busy || !valid ? 'disabled' : ''}>${busy && !card.skipping ? '提交中…' : submitLabel}</button>`}
       </div>
     </div>`;
   }
@@ -2739,32 +2815,42 @@ export class AiExplorer {
     this.voice.bind(container);
   }
 
-  private async answerCurrent(): Promise<void> {
-    if (this.voice.stopBeforeSubmit()) return;
+  private async answerCurrent(skip = false): Promise<void> {
     const sel = this.st.sel;
     const card = this.currentQuestion();
     if (!sel || !card || card.busy || this.questionGate(card)) return;
-    const { requestId, mode, questions } = card.request;
-    const answers = questions.map((q, index) => ({ questionId: q.id, answer: questionAnswer(card, index) }));
+    if (skip && (this.st.questionsCollapsed || !this.canSkipQuestion(card))) return;
+    if (this.voice.stopBeforeSubmit()) return;
+    const request = card.request;
+    const { requestId, mode, questions } = request;
+    if (skip && card.fields.some(f => f.text || (f.choice ?? -1) >= 0) &&
+        !window.confirm(`跳过${questions.length > 1 ? '本组全部 ' + questions.length + ' 个问题' : '这个问题'}？已填的回答将被丢弃。`)) return;
+    // Skipping resolves one request, without sending partial answers or a draft.
+    const answers = skip ? [] : questions.map((q, index) => ({ questionId: q.id, answer: questionAnswer(card, index) }));
     if (answers.some(({ answer }) => !answer.trim())) return;
     card.busy = true;
+    card.skipping = skip;
     card.error = '';
     this.paintQuestions();
     try {
       const result = await this.host.call<AiAnswerData>('ai.answer', {
-        provider: sel.provider, id: sel.id, requestId, mode, answers,
+        provider: sel.provider, id: sel.id, requestId, mode, answers, ...(skip && { skip: true }),
       }, 60_000);
       if (this.st.sel !== sel) return;
-      if (result?.requestId !== requestId || (result.answered !== true && result.queued !== true)) {
-        throw new Error('未收到本次回答的确认，请检查问题状态。');
+      const confirmed = skip ? result?.skipped === true
+        : result?.skipped !== true && (result?.answered === true || result?.queued === true);
+      if (result?.requestId !== requestId || !confirmed) {
+        throw new Error(skip ? '未收到跳过确认，请检查问题状态。' : '未收到本次回答的确认，请检查问题状态。');
       }
       // A poll can already have observed external removal while the positive
       // acknowledgement was in transit. Confirm it without hiding a new card.
-      if (this.st.questionCards.includes(card) && JSON.stringify(card.request.questions) === JSON.stringify(questions)) {
+      if (this.st.questionCards.includes(card) && (skip ? card.request === request :
+          JSON.stringify(card.request.questions) === JSON.stringify(questions))) {
         const remaining = this.st.questionCards.filter((item) => item !== card);
         this.syncQuestions(remaining.map((item) => item.request), ++this.snapshotClock);
       }
-      this.host.toast(result.queued ? '答案已排队，将在下一轮发送' : '已提交回答');
+      this.host.toast(skip ? (mode !== 'direct' ? '已在 AIOmne 中跳过提问' : questions.length > 1 ? '已跳过本组问题' : '已跳过问题')
+        : result.queued ? '答案已排队，将在下一轮发送' : '已提交回答');
       this.catchUpSoon(500);
       this.scheduleApprovalRefresh(300);
     } catch (error) {
@@ -2773,6 +2859,7 @@ export class AiExplorer {
       this.scheduleApprovalRefresh(300);
     } finally {
       card.busy = false;
+      card.skipping = false;
       if (this.st.sel === sel && this.currentQuestion() === card) this.paintQuestions();
     }
   }
@@ -2830,6 +2917,7 @@ export class AiExplorer {
     const state = this.st;
     const sel = state.sel;
     if (!sel || detail.summary?.id !== sel.id || detail.summary.provider !== sel.provider) return;
+    if (sel.provider === 'codex' || sel.provider === 'dsh') this.syncModel(detail, read);
     if (sel.provider === 'codex') this.syncApprovalSettings(detail.summary, read);
     const old = state.approvals;
     const machine = this.desktopMachine();
@@ -2940,6 +3028,160 @@ export class AiExplorer {
     this.settingsEditor?.sync();
     this.paintApprovals();
     this.paintDesktopApprovals();
+  }
+
+  private currentModel: ModelChoice = {};
+  private readonly modelMarkup = new WeakMap<HTMLElement, string>();
+
+  private draftModel(): ModelChoice {
+    const model = this.st.modelOverride.trim();
+    return { ...(model && { model }), ...(this.st.effort && { effort: this.st.effort }) };
+  }
+
+  private supportsModelPicker(provider: string, creating: boolean): boolean {
+    const caps = this.providerCaps(provider);
+    if (provider === 'dsh') {
+      if (!this.host.hasCap('ai.models')) return false;
+      if (creating) return caps.createModelSwitch === true;
+      return this.host.hasCap('ai.setModel') && this.st.controls.sessionModelSwitch === true;
+    }
+    return creating ? caps.createModelSwitch ?? caps.modelSwitch : caps.modelSwitch ||
+      (!!caps.sessionModelSwitch && this.host.hasCap('ai.setModel'));
+  }
+
+  private modelButtonHtml(summary: AiSessionSummary): string {
+    const id = this.currentModel.model || summary.model;
+    const label = modelLabel({ ...this.currentModel, model: id }, '跟随客户端');
+    if (!this.supportsModelPicker(summary.provider, false) || !this.host.canWrite()) {
+      return id ? `<span class="truncate">${esc(label)}</span>` : '';
+    }
+    return `<button type="button" class="ghost sm" aria-haspopup="dialog" aria-label="切换模型，当前为${esc(label)}"
+        title="切换模型 · ${esc(label)}"><span>模型</span><span class="truncate">${esc(label)}</span>${icon('chevron', 13)}</button>`;
+  }
+
+  private draftModelHtml(): string {
+    const choice = this.draftModel();
+    if (!choice.model && !choice.effort) return '';
+    const disabled = this.st.busyOp ? 'disabled' : '';
+    return `<button type="button" class="ghost sm truncate" ${disabled}>下条消息 · ${esc(modelLabel(choice))}</button>
+      <button type="button" data-model-clear class="ghost sm" aria-label="清除下条消息的模型设置" ${disabled}>${icon('close', 14)}</button>`;
+  }
+
+  private paintModel(): void {
+    const update = (id: string, html: () => string) => {
+      const el = document.getElementById(id);
+      if (!el) return;
+      const next = html();
+      if (this.modelMarkup.get(el) !== next) {
+        this.modelMarkup.set(el, next);
+        el.innerHTML = next;
+      }
+    };
+    const summary = this.st.detail?.summary;
+    if (summary) update('ai-session-model', () => this.modelButtonHtml(summary));
+    update('ai-draft-model', () => this.draftModelHtml());
+  }
+
+  // Model confirmations and detail polls may arrive in either order.
+  private syncModel(detail: AiSessionDetail, read: number): void {
+    const controls = detail.controls ?? {};
+    if (read >= this.modelRead) {
+      this.modelRead = read;
+      const dsh = detail.summary.provider === 'dsh';
+      if (dsh && typeof controls.sessionModelSwitch === 'boolean') {
+        this.st.controls.sessionModelSwitch = controls.sessionModelSwitch;
+        if (this.st.detail?.controls) this.st.detail.controls.sessionModelSwitch = controls.sessionModelSwitch;
+      }
+      const model = (dsh && typeof controls.modelId === 'string' && dshModelRoute(controls.modelId) && controls.modelId)
+        || detail.summary.model || (typeof controls.model === 'string' ? controls.model : undefined);
+      if (model) this.currentModel = { model, effort: typeof controls.reasoningEffort === 'string' ? controls.reasoningEffort : undefined };
+    }
+    const { model, effort } = this.currentModel;
+    if (!model) return this.paintModel();
+    const route = dshModelRoute(model);
+    const display = route?.model ?? model;
+    for (const row of [detail.summary, this.st.detail?.summary, this.selectedSummary()]) {
+      if (row && row.id === detail.summary.id && row.provider === detail.summary.provider) row.model = display;
+    }
+    for (const c of [detail.controls, this.st.detail?.controls, this.st.controls]) {
+      if (!c) continue;
+      c.model = display;
+      c.reasoningEffort = effort;
+      if (detail.summary.provider === 'dsh') c.modelId = route ? model : undefined;
+    }
+    this.paintModel();
+    const info = document.getElementById('ai-control-info');
+    if (info && this.st.detail) info.innerHTML = this.controlInfoHtml(this.st.detail);
+  }
+
+  private openModelPicker(creating: boolean): void {
+    const state = this.st;
+    const sel = state.sel;
+    const provider = creating ? state.newProvider : sel?.provider;
+    if (!provider || this.modelEditor || creating !== state.newOpen || !this.host.canWrite() ||
+        !this.supportsModelPicker(provider, creating) || (!creating && (!state.detail || !sel))) return;
+    const machine = this.host.selectedAgentId();
+    const dsh = provider === 'dsh';
+    const canSave = !creating && this.host.hasCap('ai.setModel') &&
+      (dsh || (this.providerCaps(provider).sessionModelSwitch ?? provider === 'codex'));
+    const initial = creating ? {} : this.currentModel;
+    let closed = false;
+    const connected = () => !closed && this.st === state && this.st.sel === sel && this.st.newOpen === creating &&
+      (!creating || state.newProvider === provider) && this.host.selectedAgentId() === machine;
+    const check = () => {
+      if (!connected()) return '会话或电脑已切换，请重新选择。';
+      if (!this.host.canWrite() || !this.supportsModelPicker(provider, creating)) return '这台电脑当前不允许修改模型。';
+      if (creating ? state.newBusy : state.busyOp || state.manageBusy || state.detailLoading) return '请等待当前操作完成。';
+      return '';
+    };
+    const apply = async (choice: ModelChoice, target: ModelTarget) => {
+      const problem = check();
+      if (problem) return problem;
+      if (target === 'new' && creating) {
+        state.newModel = choice;
+        const label = document.querySelector('#ai-new-model span');
+        if (label) label.textContent = modelLabel(choice);
+        return '';
+      }
+      if (target === 'message' && !creating && this.providerCaps(provider).modelSwitch) {
+        state.modelOverride = choice.model || '';
+        state.effort = choice.effort || '';
+        this.paintControls();
+        return '';
+      }
+      if (!sel || !canSave || !choice.model || !this.host.hasCap('ai.setModel')) return '当前连接不支持保存到会话。';
+      if (this.currentModel.model !== initial.model || this.currentModel.effort !== initial.effort) {
+        return '当前模型已变化，请关闭后重新选择。';
+      }
+      try {
+        const saved = await this.host.call<AiSetModelData>('ai.setModel', { provider, id: sel.id, ...choice }, 32_000);
+        if (!connected() || !state.detail) return '会话已切换，请回原会话核对。';
+        if (saved?.id !== sel.id || saved.provider !== provider || saved.appliesFrom !== (dsh ? 'nextStep' : 'nextTurn') ||
+            saved.model !== choice.model || (choice.effort && choice.effort !== saved.effort)) {
+          return '客户端未确认所选模型，请刷新会话后核对。';
+        }
+        state.modelOverride = state.effort = '';
+        const display = dshModelRoute(saved.model)?.model ?? saved.model;
+        this.syncModel({ ...state.detail, summary: { ...state.detail.summary, model: display },
+          controls: { ...state.controls, model: display, ...(dsh && { modelId: saved.model }), reasoningEffort: saved.effort } }, ++this.snapshotClock);
+        this.paintControls();
+        this.host.toast(dsh ? `已保存 ${modelLabel(saved)}，从下一次模型调用生效` : `已保存 ${saved.model}，从下一轮生效`);
+        return '';
+      } catch (e) {
+        return errorText(e) + (dsh ? ' 请核对当前会话的模型。' : ' 也可以选择「随消息提交」。');
+      }
+    };
+    this.modelEditor = showModelPicker({
+      title: creating ? this.providerLabel(provider) : state.detail?.summary.title || provider,
+      provider, creating, canSave, current: initial, draft: creating ? state.newModel : this.draftModel(),
+      canQueue: !!this.providerCaps(provider).queueModelSwitch,
+      load: this.host.hasCap('ai.models') ? async () => {
+        const result = await this.host.call<AiModelsData>('ai.models', { provider, ...(dsh && !creating && sel && { id: sel.id }) }, 22_000);
+        if (!Array.isArray(result?.models)) throw new Error('无效的模型列表');
+        return result.models;
+      } : undefined,
+      check, apply, closed: () => { closed = true; this.modelEditor = undefined; },
+    });
   }
 
   private openApprovalSettings(): void {
@@ -3304,7 +3546,7 @@ export class AiExplorer {
       <div class="chat-meta">
         ${progress ? '<strong>进度</strong>' : user ? '' : `<span class="client-avatar p-${esc(providerKind(this.st.sel?.provider ?? ''))}">${icon('code')}</span><strong>${esc(name)}</strong>`}
         <time>${esc(clock)}</time>${ev.control?.pending ? '<span>发送中…</span>' : ''}
-        <button class="copy-message" data-copy="${idx}" title="复制消息" aria-label="复制消息">${icon('copy',14)}</button>
+        ${idx < 0 ? '' : `<button class="copy-message" data-copy="${idx}" title="复制消息" aria-label="复制消息">${icon('copy',14)}</button>`}
       </div>
       <div class="chat-content${user ? '' : ' ev-md'}">${search ? highlightInHtml(html, search) : html}</div>
     </article>`;
@@ -3566,7 +3808,8 @@ export class AiExplorer {
     push('agent preset', controls.agentPreset ?? detail.summary.control.agentPreset);
     const depth = controls.delegationDepth ?? detail.summary.control.delegationDepth;
     if (typeof depth === 'number') rows.push(['delegation depth', String(depth)]);
-    push('模型', controls.model ?? detail.summary.model);
+    push('模型', detail.summary.model ?? controls.model);
+    push('推理强度', controls.reasoningEffort);
     push('项目目录', controls.cwd ?? detail.summary.cwd);
     for (const key of ['source', 'originator', 'cliVersion', 'threadSource', 'historyMode', 'agentPath', 'parentThreadId'] as const) {
       push(key.replace(/([A-Z])/g, ' $1').toLowerCase(), controls[key]);
@@ -3694,6 +3937,7 @@ export class AiExplorer {
       const old = previous[i];
       return !old || old.id !== item.id || old.seq !== item.seq || old.text !== item.text || old.time !== item.time ||
         old.queueGroup !== item.queueGroup || old.queueVersion !== item.queueVersion || old.canEditText !== item.canEditText ||
+        old.model !== item.model || old.effort !== item.effort ||
         old.status !== item.status || old.target !== item.target || old.images !== item.images || old.canSteer !== item.canSteer;
     });
     const writerChanged = current?.pendingId !== summary.pendingId || current?.waitingForWriter !== summary.waitingForWriter ||
@@ -3847,16 +4091,7 @@ export class AiExplorer {
         ${voiceField('ai-draft', `<textarea id="ai-draft" aria-label="输入消息" rows="2" placeholder="${this.draftPlaceholder(canSend, canSteer)}"
           spellcheck="false" ${anyControl && !busy ? '' : 'disabled'}>${esc(this.st.draft)}</textarea>`, !anyControl || busy, this.voice.available)}
         <span class="ai-attach-list" id="ai-attach-list">${this.attachmentsHtml()}</span>
-        <div class="ai-compose-extras" id="ai-compose-extras">
-          <input id="ai-opt-model" class="ai-opt" value="${esc(this.st.modelOverride)}" placeholder="本轮模型" spellcheck="false" ${
-            canSend && this.providerCaps(this.st.sel?.provider ?? '').modelSwitch && !busy ? '' : 'disabled'
-          } />
-          <select id="ai-opt-effort" class="ai-opt" ${canSend && this.providerCaps(this.st.sel?.provider ?? '').modelSwitch && !busy ? '' : 'disabled'}>
-            ${['', 'minimal', 'low', 'medium', 'high', 'xhigh']
-              .map((value) => `<option value="${value}" ${this.st.effort === value ? 'selected' : ''}>${value ? `推理 · ${value}` : '推理 · 默认'}</option>`)
-              .join('')}
-          </select>
-        </div>
+        <div id="ai-draft-model">${this.draftModelHtml()}</div>
         ${this.st.sel?.provider === 'codex' ? '' : `<div class="ai-compose-opts" id="ai-opt-row">
           <input id="ai-opt-permission" class="ai-opt" value="${esc(this.st.permissionMode)}" placeholder="权限模式" spellcheck="false" ${
             canSend && !busy ? '' : 'disabled'
@@ -3887,7 +4122,7 @@ export class AiExplorer {
             this.interruptTitle(interruptReasons),
           )}">中断</button>
           <button id="ai-adv-toggle" aria-label="会话设置" type="button" class="ghost sm ai-adv-toggle"
-            title="${this.st.sel?.provider === 'codex' ? '模型和推理强度，审批设置在会话顶部' : '模型、推理强度、权限和审批选项'}">${icon('settings')}<span>设置</span></button>
+            title="${this.st.sel?.provider === 'codex' ? '操作说明，模型和审批设置在会话顶部' : '权限和审批选项'}">${icon('settings')}<span>设置</span></button>
         </div>
         <div class="ai-runline" id="ai-runline" aria-live="polite">${this.runLineHtml()}</div>
         <div id="ai-desktop-approvals">${this.desktopApprovalsHtml()}</div>
@@ -3974,6 +4209,11 @@ export class AiExplorer {
       }
     }
     if (!caps[action]) reasons.push(`${clientName(sel.provider)} 暂不支持此操作`);
+    if ((action === 'send' || action === 'queue') && (this.st.modelOverride || this.st.effort) && !caps.modelSwitch) {
+      reasons.push('当前连接已无法使用所选模型，请重连或清除下条消息的模型设置');
+    } else if (action === 'queue' && (this.st.modelOverride || this.st.effort) && !caps.queueModelSwitch) {
+      reasons.push('当前客户端不能保留排队消息的模型，请直接发送或更新 AIOmne 客户端');
+    }
     if (action === 'queue' && !caps.queue && caps.steer) reasons.push('(steering is advertised instead, but ai.queue is not)');
     if (!this.host.canWrite()) {
       reasons.push('机器为只读模式，请在本机开启编辑权限');
@@ -4124,8 +4364,9 @@ export class AiExplorer {
   }
 
   /** One `ai.session` page (the active kind filter is applied when set). */
-  private callSession(provider: string, id: string, offset: number, limit: number, tail = false): Promise<AiSessionDetail> {
+  private callSession(provider: string, id: string, offset: number, limit: number, tail = false, preview = false): Promise<AiSessionDetail> {
     const args: Record<string, unknown> = { provider, id, offset, limit, withRaw: this.st.view === 'detail', ...(tail ? { tail: true } : {}) };
+    if (preview) args.acceptPreview = true;
     const kinds = this.activeKinds();
     if (kinds.length) args.kinds = kinds;
     const read = this.st.detailLoading && this.st.sel?.provider === provider && this.st.sel.id === id ? this.sessionRead : undefined;
@@ -4177,7 +4418,26 @@ export class AiExplorer {
     const compact = view === 'conversation' && window.matchMedia?.('(max-width: 900px)').matches;
     const retry = view === 'conversation' && read?.retry;
     const limit = retry ? RETRY_TAIL_SIZE : compact ? PHONE_TAIL_SIZE : PAGE_SIZE;
-    const first = await this.callSession(provider, id, 0, limit, true);
+    const preview = !!read && !scope.detail && !retry && view === 'conversation' && provider === 'codex' &&
+      this.host.hasCap('ai.sessionPreview');
+    let first = await this.callSession(provider, id, 0, limit, true, preview);
+    if (first?.preview) {
+      if (!preview || !read || first.summary?.provider !== provider || first.summary.id !== id) {
+        throw new Error('会话预览与当前会话不符，请重新读取。');
+      }
+      if (scope !== this.st || read !== this.sessionRead || scope.sel?.id !== id || scope.sel.provider !== provider ||
+          this.st.view !== view || !scope.detailLoading || scope.newOpen) return first;
+      const entries = first.events.filter(ev => (ev.kind === 'message.user' || ev.kind === 'message.assistant') &&
+        typeof ev.text === 'string' && Number.isSafeInteger(ev.seq)).slice(-2);
+      if (entries.length) {
+        read.preview = entries;
+        this.paintDetail();
+      }
+      // Fetch the authoritative page once. Never start watches or advance
+      // read receipts from an approximate tail position.
+      first = await this.callSession(provider, id, 0, limit, true);
+      if (first?.preview) throw new Error('会话历史尚未就绪，请重新读取。');
+    }
     // An older agent ignores tail and starts at zero. Only it needs a second call.
     if (scope !== this.st || this.st.view !== view || (read && read !== this.sessionRead)) return first;
     return first.hasMore && first.total > limit
@@ -4391,8 +4651,10 @@ export class AiExplorer {
     if (!this.st.newOpen || this.st.newBusy) return;
     const capable = this.st.providers.filter(p => p.capabilities.create);
     const current = capable.find(p => p.id === this.st.newProvider);
-    if (current && document.getElementById('ai-new-provider')) return;
-    if (!current) this.st.newProvider = capable[0]?.id ?? '';
+    if (current && document.getElementById('ai-new-provider') &&
+        !!document.getElementById('ai-new-model') === this.supportsModelPicker(current.id, true)) return;
+    if (!current || !this.supportsModelPicker(current.id, true)) this.modelEditor?.close();
+    if (!current && !this.st.newModel.model && !this.st.newModel.effort) this.st.newProvider = capable[0]?.id ?? '';
     this.paintDetail();
   }
 
@@ -4400,12 +4662,14 @@ export class AiExplorer {
     if (this.st.newBusy) return;
     this.host.routeList?.();
     this.settingsEditor?.close();
+    this.modelEditor?.close();
     this.queueEditor?.close();
     this.voice.cancel();
     this.setMobileDetail(true);
     const capable = this.st.providers.filter((p) => p.capabilities.create);
     const current = fromBoard?.provider ?? this.st.providerFilter ?? this.st.sel?.provider;
     this.st.newOpen = true;
+    this.st.newModel = {};
     this.detachWatch();
     this.st.newFromBoard = Boolean(fromBoard);
     this.st.newProvider = current && (!capable.length || capable.some(p => p.id === current)) ? current : (capable[0]?.id ?? '');
@@ -4427,6 +4691,7 @@ export class AiExplorer {
 
   private closeNewSession(): void {
     if (this.st.newBusy) return;
+    this.modelEditor?.close();
     this.st.newOpen = false;
     this.setMobileDetail(false);
     this.st.newError = '';
@@ -4454,6 +4719,11 @@ export class AiExplorer {
       this.paintDetail();
       return;
     }
+    if ((scope.newModel.model || scope.newModel.effort) && !this.supportsModelPicker(provider, true)) {
+      this.st.newError = '客户端已无法使用所选模型。请恢复连接，或清除模型设置后再试。';
+      this.paintDetail();
+      return;
+    }
     const location = creationArgs(scope.newMode === 'project'
       ? { mode: 'project', name: scope.newName, parent: scope.newParent }
       : { mode: 'existing', cwd: scope.newCwd }, this.host.agent());
@@ -4475,7 +4745,7 @@ export class AiExplorer {
     this.st.newError = '';
     this.paintDetail();
     try {
-      const res = await this.host.call<AiNewData>('ai.new', { provider, text, ...location }, 300_000);
+      const res = await this.host.call<AiNewData>('ai.new', { provider, text, ...location, ...scope.newModel }, 300_000);
       if (this.st !== scope) return;
       const id = typeof res?.id === 'string' ? res.id : '';
       this.st.newBusy = false;
@@ -4629,7 +4899,9 @@ export class AiExplorer {
         why,
       )}</div><div class="pad"><button class="ghost sm" id="ai-new-cancel">关闭</button></div></div>`;
     }
-    const options = capable
+    const selectedUnavailable = this.st.newProvider && !capable.some(p => p.id === this.st.newProvider) &&
+      (this.st.newModel.model || this.st.newModel.effort);
+    const options = (selectedUnavailable ? `<option value="" disabled selected>${esc(this.st.newProvider)} 暂不可用</option>` : '') + capable
       .map(
         (p) =>
           `<option value="${esc(p.id)}" ${p.id === this.st.newProvider ? 'selected' : ''}>${esc(p.label)}</option>`,
@@ -4646,6 +4918,11 @@ export class AiExplorer {
           ${this.st.newProvider === 'dsh' ? '<span class="muted tiny">使用桌面桥接时，请保持 DSH 桌面端运行。未安装桥接的电脑上，新会话可能仅在网页显示。</span>' : ''}
         </label>
         ${this.creationFieldsHtml()}
+        ${this.supportsModelPicker(this.st.newProvider, true) ? `<div class="ai-new-field">模型与推理强度
+          <button type="button" id="ai-new-model" aria-haspopup="dialog" class="ghost" ${this.st.newBusy ? 'disabled' : ''}>
+            <span class="truncate">${esc(modelLabel(this.st.newModel))}</span>${icon('chevron', 15)}</button></div>`
+          : this.st.newModel.model || this.st.newModel.effort ? `<div class="ai-new-field">所选模型暂不可用 · ${esc(modelLabel(this.st.newModel))}
+            <button type="button" id="ai-new-model-clear" class="ghost" ${this.st.newBusy ? 'disabled' : ''}>清除模型设置</button></div>` : ''}
         <div class="ai-new-field">
           <label for="ai-new-text">第一条消息 <span class="muted tiny">提交后开始执行任务</span></label>
           ${voiceField('ai-new-text', `<textarea id="ai-new-text" placeholder="这个会话要做什么？" spellcheck="false" ${
@@ -5072,6 +5349,7 @@ export class AiExplorer {
     opts: { aroundSeq?: number; auto?: boolean; created?: AiNewData; retry?: boolean } = {},
   ): Promise<void> {
     this.settingsEditor?.close();
+    this.modelEditor?.close();
     this.queueEditor?.close();
     if (this.isReadingDetail()) this.markSeen(this.st.detail?.summary);
     this.revealSession(provider, id, opts.auto);
@@ -5147,6 +5425,8 @@ export class AiExplorer {
       this.st.approvalPolicy = '';
       this.st.permissionTouched = false;
       this.st.approvalTouched = false;
+      this.modelRead = 0;
+      this.currentModel = {};
       this.st.modelOverride = '';
       this.st.effort = '';
       this.st.attachments = [];
@@ -5159,7 +5439,12 @@ export class AiExplorer {
       // Preserve the exact input through a delayed transcript read and manual retry.
       if (opts.created.started === false) {
         this.st.draft = this.st.newText;
+        if (this.providerCaps(provider).modelSwitch) {
+          this.st.modelOverride = this.st.newModel.model ?? '';
+          this.st.effort = this.st.newModel.effort ?? '';
+        }
         this.st.lastError = opts.created.warning || '首条消息未确认送达，已保留草稿。请核对会话后手动发送。';
+        if (provider === 'dsh' && this.st.newModel.model) this.st.lastError += ' 请先核对会话模型，再发送。';
       }
       this.st.newText = '';
     }
@@ -5190,7 +5475,7 @@ export class AiExplorer {
       if (token !== this.st.loadToken || this.st.sel?.provider !== provider || this.st.sel.id !== id) return;
       this.sessionRead.phase = 'render';
       this.paintReadProgress();
-      if (!detail?.summary) throw new Error('电脑返回的会话记录不完整，请重新读取。');
+      if (!detail?.summary || detail.preview) throw new Error('电脑返回的会话记录不完整，请重新读取。');
       if (opts.created?.cwd && !detail.summary.cwd) detail.summary.cwd = opts.created.cwd;
       this.syncQueue(detail, read);
       this.syncCodexTurn(detail.summary, read);
@@ -5812,7 +6097,8 @@ export class AiExplorer {
     this.st.queue.push({
       id: queueId || data.pendingId, text, time: Date.now(), target: 'next-turn', status: 'queued',
       ...(images ? { images } : {}),
-      ...(queueId ? { canSteer: true } : {}),
+      ...(this.providerCaps(this.st.sel?.provider).modelSwitch && this.draftModel()),
+      ...(queueId && !this.st.modelOverride && !this.st.effort ? { canSteer: true } : {}),
     });
     if (this.st.runState !== 'running') this.st.runState = 'queued';
     const nativeQueued = (this.st.detail?.summary.nativeQueued ?? 0) + (data.nativeQueued ? 1 : 0);
@@ -5853,7 +6139,12 @@ export class AiExplorer {
     if (attachments.length) args.attachments = attachments;
     // A later upload may have the same name or bytes. Only consume the exact
     // objects submitted in this request, and only after acknowledgement.
+    const choice = caps.modelSwitch ? this.draftModel() : {};
+    Object.assign(args, choice);
     const clearSubmitted = () => {
+      if (state.modelOverride === (choice.model ?? '') && state.effort === (choice.effort ?? '')) {
+        state.modelOverride = state.effort = '';
+      }
       if (state.draft === draft) state.draft = '';
       if (attachments.length) {
         state.attachments = state.attachments.filter((file) => !attachments.includes(file));
@@ -5868,8 +6159,6 @@ export class AiExplorer {
         if (this.st.permissionTouched && this.st.permissionMode.trim()) args.permissionMode = this.st.permissionMode.trim();
         if (this.st.approvalTouched && this.st.approvalPolicy) args.approvalPolicy = this.st.approvalPolicy;
       }
-      if (caps.modelSwitch && this.st.modelOverride.trim()) args.model = this.st.modelOverride.trim();
-      if (caps.modelSwitch && this.st.effort) args.effort = this.st.effort;
     }
     this.statusRequest = undefined;
     this.st.busyOp = mode;
@@ -6288,10 +6577,8 @@ export class AiExplorer {
     if (attach) attach.disabled = !caps.attach || sendReasons.length !== 0 || busy;
     const attachButton = document.getElementById('ai-attach-btn');
     if (attachButton) attachButton.title = this.attachmentTitle();
-    for (const id of ['ai-opt-model', 'ai-opt-effort']) {
-      const field = document.getElementById(id) as HTMLInputElement | HTMLSelectElement | null;
-      if (field) field.disabled = !caps.modelSwitch || sendReasons.length !== 0 || busy;
-    }
+    this.paintModel();
+    this.modelEditor?.sync();
     const approval = document.getElementById('ai-opt-approval') as HTMLSelectElement | null;
     if (approval) {
       approval.disabled = sendReasons.length !== 0 || busy;
@@ -6329,8 +6616,8 @@ export class AiExplorer {
       if (button.hasAttribute('data-question-next') && this.voice.stopBeforeSubmit()) return;
       if (button.hasAttribute('data-question-toggle') && this.voice.stopBeforeSubmit()) return;
       if (button.hasAttribute('data-question-toggle')) this.st.questionsCollapsed = !this.st.questionsCollapsed;
-      else if (button.hasAttribute('data-question-submit')) {
-        void this.answerCurrent();
+      else if (button.hasAttribute('data-question-submit') || button.hasAttribute('data-question-skip')) {
+        void this.answerCurrent(button.hasAttribute('data-question-skip'));
         return;
       } else if (button.hasAttribute('data-question-prev') && card.index > 0) card.index--;
       else if (button.hasAttribute('data-question-next') && card.index < card.fields.length - 1) card.index++;
@@ -6651,11 +6938,21 @@ export class AiExplorer {
         if (preview) preview.textContent = this.projectPreview();
       };
     }
+    const clearNewModel = document.getElementById('ai-new-model-clear');
+    if (clearNewModel) clearNewModel.onclick = () => {
+      if (this.st.newBusy) return;
+      this.st.newModel = {};
+      this.st.newError = '';
+      this.syncNewProvider();
+      this.paintDetail();
+    };
     const newProvider = document.getElementById('ai-new-provider') as HTMLSelectElement | null;
     if (newProvider) {
       newProvider.onchange = () => {
         this.voice.cancel();
+        this.modelEditor?.close();
         this.st.newProvider = newProvider.value;
+        this.st.newModel = {};
         this.st.newError = '';
         this.paintDetail();
         document.getElementById('ai-new-provider')?.focus({ preventScroll: true });
@@ -6696,11 +6993,18 @@ export class AiExplorer {
     if (exportBtn) exportBtn.onclick = () => void this.exportSession();
     const deleteBtn = document.getElementById('ai-act-delete');
     if (deleteBtn) deleteBtn.onclick = (e) => void this.deleteSession(e);
-    // Per-turn model/effort overrides + attachments.
-    const model = document.getElementById('ai-opt-model') as HTMLInputElement | null;
-    if (model) model.oninput = () => (this.st.modelOverride = model.value);
-    const effort = document.getElementById('ai-opt-effort') as HTMLSelectElement | null;
-    if (effort) effort.onchange = () => (this.st.effort = effort.value);
+    for (const id of ['ai-session-model', 'ai-new-model']) {
+      const control = document.getElementById(id);
+      if (control) control.onclick = () => this.openModelPicker(id === 'ai-new-model');
+    }
+    const staged = document.getElementById('ai-draft-model');
+    if (staged) staged.onclick = e => {
+      if (this.st.busyOp) return;
+      if ((e.target as HTMLElement).closest('[data-model-clear]')) {
+        this.st.modelOverride = this.st.effort = '';
+        this.paintControls();
+      } else this.openModelPicker(false);
+    };
     const attach = document.getElementById('ai-attach-input') as HTMLInputElement | null;
     if (attach) {
       attach.onchange = () => {
@@ -6836,6 +7140,7 @@ export class AiExplorer {
 
   private clearTimers(): void {
     this.stopReadTimer();
+    this.statusRequest = undefined;
     this.approvalRequest = undefined;
     if (this.queryTimer !== undefined) {
       window.clearTimeout(this.queryTimer);

@@ -66,6 +66,7 @@ interface OverviewState {
   sample: MetricsSample | null;
   points: MetricPoint[];
   sub: Subscription<MetricsSample> | null;
+  sampling: boolean;
   loading: boolean;
   tried: boolean;
   error: string;
@@ -132,7 +133,7 @@ const TAB_LABEL: Record<Tab, string> = {
 };
 
 function freshOverview(): OverviewState {
-  return { sys: null, sample: null, points: [], sub: null, loading: false, tried: false, error: '' };
+  return { sys: null, sample: null, points: [], sub: null, sampling: false, loading: false, tried: false, error: '' };
 }
 function freshProcs(): ProcsState {
   return { list: [], total: 0, sort: 'cpu', busy: false, loaded: false, tried: false, query: '' };
@@ -181,6 +182,7 @@ const state = {
   client: null as FleetClient | null,
   cfg: null as DeviceConnection | null,
   connected: false,
+  foregroundRefreshUntil: 0,
   connecting: false,
   reconnecting: false,
   reconnectAttempts: 0,
@@ -403,13 +405,18 @@ try {
  * covers the "reloaded but still the old bundle" case.
  */
 function refreshActiveView(): void {
-  if (!state.connected) return;
+  // A single return to the page can trigger both visibilitychange and focus.
+  // Refresh on the first event, even when the browser never delivers the other.
+  const now = Date.now();
+  if (!state.connected || document.hidden || now < state.foregroundRefreshUntil) return;
+  state.foregroundRefreshUntil = now + 300;
   void codexInbox.refresh();
-  if (state.section === 'ai' && !state.pendingDeepLink) aiExplorer.refreshNow();
+  if (state.section === 'ai' && !state.pendingDeepLink) aiExplorer.refreshNow('foreground');
   else void activeBoard()?.refresh();
 }
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) refreshActiveView();
+  if (document.hidden) state.foregroundRefreshUntil = 0;
+  else refreshActiveView();
 });
 window.addEventListener('focus', refreshActiveView);
 
@@ -1077,18 +1084,22 @@ function selectAgent(id: string): void {
 /* --------------------------------------------------------------- dispatch */
 
 function disposePane(reason?: 'disconnect'): void {
+  state.foregroundRefreshUntil = 0;
   fileDocumentViewer?.dispose();
   fileDocumentViewer = undefined;
   disposeFilePreview?.();
   disposeFilePreview = undefined;
   closeRename();
   activeBoard()?.unmount();
+  // Invalidate outstanding reads and decrypted events, even if the user
+  // immediately comes back to the same machine. Retain completed samples.
+  const previous = ov;
+  ov = { ...previous, sub: null, sampling: false, loading: false, tried: previous.tried && !previous.loading };
   try {
-    ov.sub?.close();
+    previous.sub?.close();
   } catch {
     /* ignore */
   }
-  ov.sub = null;
   try {
     term.sub?.close();
   } catch {
@@ -1564,81 +1575,79 @@ function renderOverview(a: AgentInfo): string {
   </section>`;
 }
 
+function currentOverview(a: AgentInfo, pane: OverviewState): boolean {
+  return ov === pane && state.connected && state.section === 'machines' &&
+    state.tab === 'overview' && state.agentId === a.id;
+}
+
 function wireOverview(a: AgentInfo): void {
+  const pane = ov;
+  if (!currentOverview(a, pane)) return;
   const refresh = document.getElementById('ov-refresh');
-  if (refresh) refresh.onclick = () => void refreshSnapshot(a);
-  if (!ov.tried && !ov.loading) void loadOverview(a, false);
-  else if (state.connected) {
-    updateSysDom(a);
-    updateMetricDom();
-    drawChart();
-    startMetrics(a);
+  if (refresh) refresh.onclick = () => void refreshSnapshot(a, pane);
+  if (!pane.tried && hasCap(a, 'sys.info')) void loadSystemInfo(a, pane);
+  updateSysState(pane.loading ? '加载中…' : '');
+  updateMetricDom();
+  drawChart();
+  // The agent sends a sample immediately on subscription. Start this alongside
+  // sys.info and reserve snapshots for non-streaming hosts or explicit refresh.
+  startMetrics(a, pane);
+  if (!pane.sub && hasCap(a, 'metrics', 'metrics.stream')) {
+    void refreshSnapshot(a, pane);
   }
 }
 
-async function loadOverview(a: AgentInfo, force: boolean): Promise<void> {
-  if (ov.loading) return;
-  if (!force && ov.tried) return;
-  ov.loading = true;
-  ov.tried = true;
-  ov.error = '';
-  updateSysState('加载中…');
+async function loadSystemInfo(a: AgentInfo, pane: OverviewState): Promise<void> {
+  pane.loading = true;
+  pane.tried = true;
+  pane.error = '';
   try {
-    if (hasCap(a, 'sys.info')) {
-      try {
-        ov.sys = await callOp<SysInfo>('sys.info', {}, 20_000);
-        updateSysDom(a);
-      } catch (e) {
-        ov.error = toUiError(e).detail || toUiError(e).text;
-        reportError('sys.info', e);
-        updateSysDom(a);
-      }
-    }
-    if (hasCap(a, 'metrics', 'metrics.stream')) {
-      try {
-        const snap = await callOp<MetricsSample>('metrics.snapshot', {}, 20_000);
-        onMetricSample(snap);
-      } catch (e) {
-        reportError('metrics.snapshot', e);
-      }
-    }
+    const sys = await callOp<SysInfo>('sys.info', {}, 20_000);
+    if (currentOverview(a, pane)) pane.sys = sys;
+  } catch (e) {
+    if (!currentOverview(a, pane)) return;
+    pane.error = toUiError(e).detail || toUiError(e).text;
+    reportError('sys.info', e);
   } finally {
-    ov.loading = false;
-    updateSysState('');
-    if (state.tab === 'overview') {
+    pane.loading = false;
+    if (currentOverview(a, pane)) {
+      updateSysState('');
+      updateSysDom(a);
       updateMetricDom();
-      drawChart();
-      startMetrics(a);
     }
   }
 }
 
-async function refreshSnapshot(a: AgentInfo): Promise<void> {
+async function refreshSnapshot(a: AgentInfo, pane: OverviewState): Promise<void> {
+  if (!currentOverview(a, pane) || pane.sampling) return;
   if (!hasCap(a, 'metrics', 'metrics.stream')) {
     reportError('metrics.snapshot', { code: 'UNSUPPORTED', message: '当前客户端未启用资源监控' });
     return;
   }
+  pane.sampling = true;
   try {
     const snap = await callOp<MetricsSample>('metrics.snapshot', {}, 20_000);
-    onMetricSample(snap);
+    if (currentOverview(a, pane)) onMetricSample(snap);
   } catch (e) {
-    reportError('metrics.snapshot', e);
+    if (currentOverview(a, pane)) reportError('metrics.snapshot', e);
+  } finally {
+    pane.sampling = false;
   }
 }
 
-function startMetrics(a: AgentInfo): void {
-  if (ov.sub || !hasCap(a, 'metrics.stream') || !state.client || !state.connected) return;
+function startMetrics(a: AgentInfo, pane: OverviewState): void {
+  if (pane.sub || !hasCap(a, 'metrics.stream') || !state.client || !currentOverview(a, pane)) return;
   try {
-    ov.sub = state.client.subscribe<MetricsSample>(
+    pane.sub = state.client.subscribe<MetricsSample>(
       a.id,
       'metrics',
       { intervalMs: 1000 },
       {
-        onEvent: (sample, seq) => {
-          void seq;
-          onMetricSample(sample);
+        onEvent: sample => {
+          if (currentOverview(a, pane)) onMetricSample(sample);
         },
         onGap: (from, to) => {
+          if (!currentOverview(a, pane)) return;
           const txt = document.getElementById('ov-live-text');
           if (txt) txt.textContent = `缺少采样 ${from}–${to}`;
         },
@@ -1652,6 +1661,7 @@ function startMetrics(a: AgentInfo): void {
 
 function onMetricSample(sample: MetricsSample | null | undefined): void {
   if (!sample || typeof sample !== 'object' || !sample.mem) return;
+  if (ov.sample && sample.ts <= ov.sample.ts) return;
   ov.sample = sample;
   const cpu = Number(sample.cpu?.usage) || 0;
   const mem = Number(sample.mem.usage) || 0;
