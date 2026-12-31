@@ -4,6 +4,8 @@ import { icon } from './icons.js';
 import { compareSessionActivity, type ProjectSession } from './project-index.js';
 
 export type UsageRequest = (machineId: string, ids: NonNullable<AiUsageArgs['sessionIds']>) => Promise<AiUsageData>;
+export type QuotaRequest = (machineId: string, refresh: boolean) => Promise<{ limits: AiRateLimitSnapshot[] }>;
+export type QuotaMachine = { id: string; name: string };
 type Reference = Pick<ProjectSession, 'provider' | 'id' | 'machineId'>;
 export const usageKey = (s: Reference) => JSON.stringify([s.machineId, s.provider, s.id]);
 const stamp = (s: ProjectSession) => [s.updatedAt, s.events, s.turns, s.status].join('/');
@@ -17,7 +19,10 @@ interface ModelRow extends Totals {
   sessions: Set<string>;
   estimated: boolean;
 }
-type Snapshot = AiRateLimitSnapshot & { provider: string; machine?: string; machineId?: string };
+type Snapshot = AiRateLimitSnapshot & {
+  provider: string; machine?: string; machineId?: string;
+  source: 'live' | 'history' | 'failed' | 'loading';
+};
 type Result = AiSessionUsage | 'unsupported' | 'failed';
 interface Entry { stamp: string; result: Result; at: number }
 
@@ -85,8 +90,7 @@ export class ModelUsageStore {
   }
 }
 
-/** Only Codex currently records account limits. A closed dashboard does not
- * need to scan every transcript or wait for the detailed Token breakdown. */
+/** Legacy agents only expose limits recorded in the transcript. */
 export function quotaSources(sessions: readonly ProjectSession[]): ProjectSession[] {
   const byMachine = new Map<string, ProjectSession[]>();
   for (const s of sessions) {
@@ -99,27 +103,111 @@ export function quotaSources(sessions: readonly ProjectSession[]): ProjectSessio
   return [...byMachine.values()].flatMap(rows => rows.sort(compareSessionActivity).slice(0, 3));
 }
 
-/** Keep account windows separate from project/session Token totals. Pick the
- * latest snapshot first so an expired window cannot revive an older value. */
+/** Every transcript reading is historical, even just after a manual refresh. */
 export function currentLimits(sessions: readonly ProjectSession[], read: (s: ProjectSession) => Result | undefined,
   now = Date.now()): Snapshot[] {
-  const snapshots = new Map<string, Snapshot>();
+  const rows: Snapshot[] = [];
   for (const s of sessions) {
     if (s.hidden) continue;
     const result = read(s);
     if (!result || typeof result === 'string') continue;
     for (const snapshot of result.limits ?? []) {
-      const id = JSON.stringify([s.machineId, s.provider, snapshot.limitId]);
-      if (Number.isFinite(snapshot.updatedAt) && snapshot.updatedAt > (snapshots.get(id)?.updatedAt ?? 0)) {
-        snapshots.set(id, { ...snapshot, machineId: s.machineId, machine: s.machine, provider: s.provider });
-      }
+      rows.push({ ...snapshot, machineId: s.machineId, machine: s.machine, provider: s.provider, source: 'history' });
+    }
+  }
+  return activeLimits(rows, now);
+}
+
+/** Select the latest reading before checking the windows. An expired window
+ * must never bring an older quota back, even on an idle machine. */
+function activeLimits(rows: Snapshot[], now: number): Snapshot[] {
+  const snapshots = new Map<string, Snapshot>();
+  for (const row of rows) {
+    if (typeof row.limitId !== 'string' || !row.limitId || !Array.isArray(row.windows)) continue;
+    const id = JSON.stringify([row.machineId, row.provider, row.limitId]);
+    if (Number.isFinite(row.updatedAt) && row.updatedAt > (snapshots.get(id)?.updatedAt ?? 0)) {
+      snapshots.set(id, row);
     }
   }
   return [...snapshots.values()].map(s => ({ ...s, windows: s.windows.filter(w =>
-    Number.isFinite(w.resetsAt) && w.resetsAt > now && Number.isFinite(w.windowMinutes) && w.windowMinutes > 0 &&
+    w && Number.isFinite(w.resetsAt) && w.resetsAt > now && Number.isFinite(w.windowMinutes) && w.windowMinutes > 0 &&
     Number.isFinite(w.usedPercent) && w.usedPercent >= 0 && w.usedPercent <= 100)
     .sort((a, b) => a.windowMinutes - b.windowMinutes) })).filter(s => s.windows.length)
     .sort((a, b) => (a.machine ?? '').localeCompare(b.machine ?? '') || a.limitId.localeCompare(b.limitId));
+}
+
+interface QuotaEntry {
+  status: 'loading' | 'ready' | 'failed';
+  nextRead: number;
+  limits?: AiRateLimitSnapshot[];
+}
+const QUOTA_REFRESH_MS = 60_000;
+
+/** The dashboard's existing refresh cycle drives load(). No background
+ * requests when the view is closed, and no dependency on session activity. */
+export class CodexQuotaStore {
+  private entries = new Map<string, QuotaEntry>();
+  private repaint?: () => void;
+
+  clear(): void {
+    this.entries.clear();
+    this.repaint = undefined;
+  }
+
+  status(machineId: string): QuotaEntry['status'] | undefined {
+    return this.entries.get(machineId)?.status;
+  }
+
+  load(machines: readonly QuotaMachine[], request: QuotaRequest, onChange: () => void, force = false): void {
+    this.repaint = onChange;
+    const now = Date.now();
+    for (const { id } of machines) {
+      const previous = this.entries.get(id);
+      if (previous && (previous.status === 'loading' || (!force && now < previous.nextRead))) continue;
+      const entry: QuotaEntry = { status: 'loading', nextRead: 0, limits: previous?.limits };
+      this.entries.set(id, entry);
+      void this.read(id, entry, request, force);
+    }
+  }
+
+  private async read(id: string, entry: QuotaEntry, request: QuotaRequest, force: boolean): Promise<void> {
+    try {
+      const { limits } = await request(id, force);
+      if (!Array.isArray(limits)) throw new Error('Invalid quota response');
+      entry.limits = limits;
+      entry.status = 'ready';
+      entry.nextRead = Date.now() + QUOTA_REFRESH_MS;
+    } catch {
+      entry.status = 'failed';
+      entry.nextRead = Date.now() + 15_000;
+    }
+    if (this.entries.get(id) === entry) this.repaint?.();
+  }
+
+  resolve(machines: readonly QuotaMachine[], fallback: readonly Snapshot[], now = Date.now()): Snapshot[] {
+    const targets = new Map(machines.map(m => [m.id, m]));
+    const rows: Snapshot[] = [];
+    for (const s of fallback) {
+      const entry = s.provider === 'codex' && s.machineId && targets.has(s.machineId)
+        ? this.entries.get(s.machineId) : undefined;
+      // A successful empty result is authoritative. Older log entries may
+      // refer to a different account or limits the account no longer has.
+      if (entry?.limits || entry?.status === 'loading') continue;
+      rows.push({ ...s, source: entry?.status === 'failed' ? 'failed' : 'history' });
+    }
+    for (const { id, name } of targets.values()) {
+      const entry = this.entries.get(id);
+      if (!entry?.limits) continue;
+      for (const limit of entry.limits) {
+        // A delayed or cached RPC is not evidence of a fresh observation.
+        if (!limit) continue;
+        const fresh = now <= entry.nextRead && now - limit.updatedAt <= 2 * QUOTA_REFRESH_MS;
+        const source = entry.status === 'ready' ? (fresh ? 'live' : 'history') : entry.status;
+        rows.push({ ...limit, provider: 'codex', machineId: id, machine: name, source });
+      }
+    }
+    return activeLimits(rows, now);
+  }
 }
 
 function bucket() {
@@ -196,8 +284,10 @@ const date = (ms: number) => new Date(ms).toLocaleString('zh-CN',
 function limitHtml(s: Snapshot): string {
   const prefix = s.provider + '_';
   const label = s.limitId === s.provider ? '' : s.limitId.startsWith(prefix) ? s.limitId.slice(prefix.length) : s.limitId;
-  return `<section class="mu-limit"><div class="mu-limit-name"><strong>${esc(clientName(s.provider))} 共享额度${label ? ' · ' + esc(label) : ''}</strong>
-    <small>${s.machine ? esc(s.machine) + ' · ' : ''}${date(s.updatedAt)} 快照</small></div>
+  const state = s.source === 'failed' ? '刷新失败 · ' : s.source === 'loading' ? '刷新中 · ' : '';
+  const time = s.source === 'live' ? `实时查询 · ${date(s.updatedAt)} 更新` : `${state}历史快照 · ${date(s.updatedAt)}`;
+  return `<section class="mu-limit" data-source="${s.source}"><div class="mu-limit-name"><strong>${esc(clientName(s.provider))} 共享额度${label ? ' · ' + esc(label) : ''}</strong>
+    <small>${s.machine ? esc(s.machine) + ' · ' : ''}${time}</small></div>
     ${s.windows.map(w => {
       const n = w.windowMinutes;
       const label = n % 1440 === 0 ? `${n / 1440} 天` : n % 60 === 0 ? `${n / 60} 小时` : `${n} 分钟`;

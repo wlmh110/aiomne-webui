@@ -38,6 +38,27 @@ async function fixture(snapshot = detail()) {
   return { ui, replies, calls, messages };
 }
 
+test('the session drawer queries account limits separately from token totals and can refresh them', async t => {
+  const { ui, calls, replies } = await fixture();
+  const el = { innerHTML: '' }, quota = { innerHTML: '' }, refresh = { disabled: false };
+  t.mock.method(document, 'getElementById', id => ({ 'ai-account-quota': quota, 'ai-model-usage': el, 'ai-usage-refresh': refresh })[id] ?? null);
+  ui.host.selectedAgentId = () => 'mine';
+  ui.host.machineName = () => 'Mac';
+  ui.st.sessions = [{ ...thread, id: 'other', machineId: 'mine' }];
+  const sample = usedPercent => ({ limitId: 'codex', updatedAt: Date.now(),
+    windows: [{ windowMinutes: 10080, usedPercent, resetsAt: Date.now() + 60000 }] });
+  replies['ai.codexRateLimits'] = { limits: [sample(9)] };
+  replies['ai.usage'] = { modelsBySession: [{ ...thread, models: [], limits: [sample(0)] }] };
+  await ui.loadSessionUsage();
+  assert.deepEqual(calls, [['ai.codexRateLimits', {refresh:false}], ['ai.usage', {sessionIds:[thread]}]]);
+  assert.match(quota.innerHTML, /Mac.*实时查询.*91%/s);
+  assert.doesNotMatch(el.innerHTML, /共享额度|100%/);
+  replies['ai.codexRateLimits'] = { limits: [sample(12)] };
+  await ui.loadSessionUsage(true);
+  assert.deepEqual(calls[2], ['ai.codexRateLimits', {refresh:true}]);
+  assert.match(quota.innerHTML, /88%/);
+});
+
 test('the session drawer uses a recent quota on this machine and only counts the opened session', async t => {
   const { ui, calls, replies } = await fixture();
   const el = { innerHTML: '' }, refresh = { disabled: false };

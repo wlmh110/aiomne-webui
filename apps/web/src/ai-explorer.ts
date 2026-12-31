@@ -57,7 +57,7 @@ import { voiceField, VoiceInput } from './voice-input.js';
 import { clientName, esc, fmtCompact, fmtNum } from './ai-format.js';
 import { approvalRow, canDecide } from './approval.js';
 import { approvalMode, approvalSettings, sameSettings, showApprovalEditor } from './codex-approval-settings.js';
-import { currentLimits, quotaSources, usageHtml, usageReport } from './model-usage.js';
+import { CodexQuotaStore, currentLimits, quotaHtml, quotaSources, usageHtml, usageReport } from './model-usage.js';
 import { compareSessionActivity, isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionActivityAt, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
 import { creationArgs, previewProjectPath, supportsProjectCreation, type CreationLocation } from './project-creation.js';
 import { applyName, renameButton, renameFromList, type NameChange, type RenameAction } from './rename.js';
@@ -949,6 +949,7 @@ export class AiExplorer {
   private static readonly SEEN_KEY = 'aiomne:ai:lastSeen';
 
   private readonly timelineScroll = new TimelineScroll();
+  private readonly quota = new CodexQuotaStore();
   // Dictation belongs to the selected computer. The conversation provider
   // only receives the draft when the user later submits it.
   private readonly voice = new VoiceInput(() => {
@@ -991,6 +992,7 @@ export class AiExplorer {
     this.queueEditor?.close();
     this.voice.cancel();
     this.timelineScroll.reset();
+    this.quota.clear();
     this.clearResources();
     this.detachWatch();
     this.clearTimers();
@@ -1180,6 +1182,7 @@ export class AiExplorer {
     this.statusPoll = window.setInterval(() => {
       if (!this.st.sel || this.st.newOpen || this.st.detailLoading) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (document.getElementById('ai-detail')?.classList.contains('side-open')) this.refreshSessionQuota();
       this.attachWatchIfLive();
       void this.refreshSelectedStatus();
     }, SESSION_POLL_MS);
@@ -3778,6 +3781,7 @@ export class AiExplorer {
       <div class="muted tiny mono session-id">${esc(detail.summary.id)}</div>
       <div class="card ai-card mu-card">
         <div class="card-h"><span>额度与用量</span><button type="button" id="ai-usage-refresh" class="ghost right" aria-label="刷新额度和用量">${icon('refresh',15)}</button></div>
+        <div class="mu-body" id="ai-account-quota"></div>
         <div class="mu-body" id="ai-model-usage"></div>
       </div>
       <div class="card ai-card"><div class="card-h"><span>运行环境</span></div><div id="ai-control-info">${this.controlInfoHtml(
@@ -5183,17 +5187,38 @@ export class AiExplorer {
 
   /* ------------------------------------------------------------------ usage */
 
-  private async loadSessionUsage(): Promise<void> {
+  private refreshSessionQuota(force = false): boolean {
+    const id = this.host.selectedAgentId?.();
+    const el = document.getElementById('ai-account-quota');
+    if (!el || !id || this.st.sel?.provider !== 'codex' || !this.host.hasCap('ai.codexRateLimits')) return false;
+    const machines = [{ id, name: this.host.machineName() }];
+    const paint = () => {
+      if (this.host.selectedAgentId() !== id || el !== document.getElementById('ai-account-quota')) return;
+      const limits = this.quota.resolve(machines, []);
+      const status = this.quota.status(id);
+      const reason = status === 'loading' ? '正在查询额度…' : status === 'failed'
+        ? '实时查询失败，请检查 Codex 登录和网络' : '当前账号未提供可用额度';
+      const html = quotaHtml(limits) || `<div class="mu-note">${reason}</div>`;
+      if (el.innerHTML !== html) el.innerHTML = html;
+    };
+    this.quota.load(machines, (_, refresh) => this.host.call('ai.codexRateLimits', { refresh }, 45_000), paint, force);
+    paint();
+    return true;
+  }
+
+  private async loadSessionUsage(force = false): Promise<void> {
     const sel = this.st.sel;
     const el = document.getElementById('ai-model-usage');
     const refresh = document.getElementById('ai-usage-refresh') as HTMLButtonElement | null;
     const session = this.st.detail?.summary;
-    if (!sel || !session || !el || !refresh || refresh.disabled) return;
+    if (!sel || !session || !el || !refresh) return;
+    const account = this.refreshSessionQuota(force);
+    if (refresh.disabled) return;
     refresh.disabled = true;
     if (!el.innerHTML) el.innerHTML = '<div class="mu-note">正在读取额度和用量…</div>';
     const machineId = this.host.selectedAgentId?.() ?? undefined;
     const current = { ...session, machineId };
-    const recent = sel.provider === 'codex' ? quotaSources(this.st.sessions.filter(s =>
+    const recent = !account && sel.provider === 'codex' ? quotaSources(this.st.sessions.filter(s =>
       !s.machineId || s.machineId === machineId)) : [];
     const sources = [current, ...recent.filter(s => s.id !== sel.id).map(s => ({ ...s, machineId }))];
     let result: AiUsageData | undefined;
@@ -5204,10 +5229,10 @@ export class AiExplorer {
     } catch { /* Show a local retry without breaking the open conversation. */ }
     if (el !== document.getElementById('ai-model-usage') || this.st.sel !== sel) return;
     refresh.disabled = false;
-    const limits = currentLimits(sources, s => result?.modelsBySession?.find(r => r.provider === s.provider && r.id === s.id));
+    const limits = account ? [] : currentLimits(sources, s => result?.modelsBySession?.find(r => r.provider === s.provider && r.id === s.id));
     const detail = result?.modelsBySession?.find(s => s.provider === sel.provider && s.id === sel.id);
     const report = usageReport([current], () => detail ?? (result && !result.modelsBySession ? 'unsupported' : 'failed'), Date.now(), limits);
-    const note = limits.length || !detail ? '' : sel.provider === 'codex' ? '暂无有效额度快照' : '该客户端未提供额度数据';
+    const note = account || limits.length || !detail ? '' : sel.provider === 'codex' ? '暂无有效额度快照' : '该客户端未提供额度数据';
     el.innerHTML = (note ? `<div class="mu-note">${note}</div>` : '') + usageHtml(report, { single: true });
     // A legacy agent may know the session totals without any per-model data.
     const stats = this.st.stats;
@@ -6677,7 +6702,7 @@ export class AiExplorer {
     }
     const usageRefresh = document.getElementById('ai-usage-refresh');
     if (usageRefresh) {
-      usageRefresh.onclick = () => void this.loadSessionUsage();
+      usageRefresh.onclick = () => void this.loadSessionUsage(true);
       if (document.getElementById('ai-detail')?.classList.contains('side-open')) void this.loadSessionUsage();
     }
     const sideToggle = document.getElementById('ai-side-toggle');

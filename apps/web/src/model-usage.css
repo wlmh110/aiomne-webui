@@ -27,6 +27,8 @@
 .mu-quota-note { color: var(--dim); font-size: 12px; line-height: 1.5; }
 .mu-quotas + .mu-quota-note { margin-top: 7px; }
 .mu-quotas + .mu-summary { margin-top: 12px; }
+#ai-account-quota:not(:empty) { margin-bottom: 12px; }
+#ai-account-quota:empty { display: none; }
 .mu-limit { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); align-items: center; gap: 8px;
   background: #182638; padding: 12px 16px; border-radius: 9px; }
 .mu-limit + .mu-limit { margin-top: 6px; }
@@ -37,6 +39,9 @@
 .mu-window b { font-size: 23px; font-weight: 620; line-height: 1.1; color: #7be3c6; }
 .mu-window[data-level=low] b { color: #ffce84; }
 .mu-window[data-level=empty] b { color: #ff998b; }
+.mu-limit:not([data-source=live]) { background: #20252d; }
+.mu-limit:not([data-source=live]) .mu-window b { color: #b4c0d0; font-size: 16px; font-weight: 500; }
+.mu-limit:not([data-source=live]) .mu-limit-name small { color: #f2c788; }
 .mu-note, .mu-empty { font-size: 13px; line-height: 1.6; padding: 6px 0 10px; color: var(--dim); }
 .mu-labels, .mu-row, .mu-sum {
   display: grid; grid-template-columns: minmax(0,1.5fr) minmax(150px,1fr) repeat(3,minmax(96px,.85fr));

@@ -321,6 +321,7 @@ const boardHost: BoardHost = {
   current: () => hasAi(currentAgent()) ? state.agentId : null,
   list: id => callAgentOp(id, 'ai.sessions', { limit: 2000, deferProviders: true }, 45000),
   usage: (id, sessionIds) => callAgentOp(id, 'ai.usage', { sessionIds }, 120000),
+  quota: (id, refresh) => callAgentOp(id, 'ai.codexRateLimits', { refresh }, 45_000),
   open: openProjectSession,
   create: openProjectCreation,
   canCreateProject: id => supportsProjectCreation(state.peers.find(peer => peer.id === id)),

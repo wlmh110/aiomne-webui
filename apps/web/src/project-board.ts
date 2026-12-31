@@ -4,17 +4,18 @@ import { approvalMode } from './codex-approval-settings.js';
 import { fmtAgo, fmtClock, providerBadge } from './ai-explorer.js';
 import { icon } from './icons.js';
 import { applyName, renameButton, renameFromList, type NameChange, type RenameAction } from './rename.js';
-import { ModelUsageStore, currentLimits, quotaHtml, quotaSources, usageHtml, usageKey, usageReport, type UsageRequest, type UsageSelection } from './model-usage.js';
+import { CodexQuotaStore, ModelUsageStore, currentLimits, quotaHtml, quotaSources, usageHtml, usageKey, usageReport, type QuotaRequest, type UsageRequest, type UsageSelection } from './model-usage.js';
 import { buildProjects, filterProjects, filterProjectSessions, isClientOrWebSession, isWebDshSession, projectKey, projectStatus, sessionActivityAt, sessionStatusLabel, SESSION_POLL_MS } from './project-index.js';
 import type { ProjectFilter, ProjectGroup, ProjectSession } from './project-index.js';
 
-interface Machine { id: string; name: string }
+interface Machine { id: string; name: string; caps?: unknown }
 export interface ProjectCreation { machine: string; cwd?: string; provider?: string }
 export interface BoardHost {
   machines(): Machine[];
   current(): string | null;
   list(id: string): Promise<AiSessionsData>;
   usage: UsageRequest;
+  quota?: QuotaRequest;
   open(session: ProjectSession): void;
   create?(input: ProjectCreation): void;
   canCreateProject?(machine: string): boolean;
@@ -112,6 +113,7 @@ export class ProjectBoard {
   private markup = '';
   private fragments = new Map<string, string>();
   private readonly usage = new ModelUsageStore();
+  private readonly quota = new CodexQuotaStore();
   constructor(private host: BoardHost) {}
 
   private get view() { return this.key ? this.detail : this.overview; }
@@ -121,6 +123,7 @@ export class ProjectBoard {
     this.machine = '';
     this.scope = 'client';
     this.usage.clear();
+    this.quota.clear();
     this.clear();
   }
 
@@ -254,14 +257,14 @@ export class ProjectBoard {
       if (button.id === 'project-create') {
         const target = this.creationTarget();
         if (target) this.host.create?.(target);
-      } else if (button.id === 'project-refresh') void this.refresh();
+      } else if (button.id === 'project-refresh') void this.refresh(true);
       else if (button.id === 'project-usage-toggle') {
         this.view.usageOpen = !this.view.usageOpen;
         this.view.model = null;
         this.paint();
       } else if (button.id === 'project-usage-refresh') {
         this.usage.clear();
-        this.paint();
+        this.paint(true);
       } else if (button.dataset.usageClient) {
         const provider = button.dataset.usageClient;
         const { expanded } = this.view;
@@ -340,12 +343,12 @@ export class ProjectBoard {
     void this.refresh();
   }
 
-  async refresh(): Promise<void> {
+  async refresh(forceQuota = false): Promise<void> {
     if (!this.root || this.loading) return;
     const generation = ++this.generation;
     const machines = this.host.machines().filter(m => this.machine === '*' || m.id === this.machine);
     this.loading = true;
-    this.paint();
+    this.paint(forceQuota);
     const warnings: string[] = [];
     const sessions: ProjectSession[] = [];
     let succeeded = 0;
@@ -409,7 +412,7 @@ export class ProjectBoard {
     root.scrollTop = this.view.top;
   }
 
-  private paint(): void {
+  private paint(forceQuota = false): void {
     const root = this.root;
     if (!root) return;
     const project = this.groups.find(g => g.key === this.key);
@@ -442,7 +445,7 @@ export class ProjectBoard {
     const hint = this.key ? [project?.machine, project?.cwd].filter(Boolean).join(' · ')
       : `${fmtNum(this.groups.length)} 个项目 · ${fmtNum(this.groups.filter(g => g.active).length)} 个运行中`;
     set('summary', `<span title="${esc(hint)}">${esc(hint)}</span><span>${this.loading ? '正在同步…' :
-      this.synced ? `${fmtClock(this.synced)} 更新 · 每 12 秒刷新` : '等待同步'}</span>`);
+      this.synced ? `会话 ${fmtClock(this.synced)} · 每 ${SESSION_POLL_MS / 1000} 秒刷新` : '等待同步'}</span>`);
     set('metrics', filters.map(([status, label, symbol]) => {
       const n = groups.reduce((sum, g) => sum + count(g, status), 0);
       return `<button type="button" data-project-filter="${status}" class="pc-${status}" aria-pressed="${filter === status}">
@@ -460,14 +463,29 @@ export class ProjectBoard {
     // Shared limits follow the machine even when the user filters to an old
     // project. Only the explicitly opened Token report scans the full scope.
     const accounts = this.key ? this.index.filter(s => s.machineId === project?.machineId) : this.index;
-    const recent = quotaSources(accounts);
+    // An idle machine (even one with zero sessions) can still have an account
+    // balance. Query it independently of the much larger Token report.
+    const targets = this.host.machines().filter(m =>
+      (this.key ? m.id === project?.machineId : this.machine === '*' || m.id === this.machine) &&
+      this.host.quota && (m.caps as Record<string, number> | undefined)?.['ai.codexRateLimits'] === 1);
+    if (this.host.quota) this.quota.load(targets, this.host.quota, () => this.paint(), forceQuota);
+    const live = new Set(targets.map(m => m.id));
+    const recent = quotaSources(accounts.filter(s => !live.has(s.machineId!) || this.quota.status(s.machineId!) === 'failed'));
     const scope = !usageOpen ? [] : this.key ? rows : matches.flatMap(g => filterProjectSessions(g, filter));
     const requested = usageOpen ? [...new Set([...recent, ...scope])] : recent;
     this.usage.load(requested, this.host.usage, () => this.paint(), !usageOpen);
     const read = (s: ProjectSession) => this.usage.read(s);
-    const limits = currentLimits(accounts, read);
+    const limits = this.quota.resolve(targets, currentLimits(accounts, read));
     const missing = new Map<string, string>();
+    for (const m of targets) {
+      if (limits.some(l => l.machineId === m.id && l.provider === 'codex')) continue;
+      const status = this.quota.status(m.id);
+      const reason = status === 'loading' ? '正在查询额度…' : status === 'failed'
+        ? '实时查询失败，请检查 Codex 登录和网络' : '当前账号未提供可用额度';
+      missing.set(m.id, `Codex · ${esc(m.name)} · ${reason}`);
+    }
     for (const s of recent) {
+      if (live.has(s.machineId!)) continue;
       if (limits.some(l => l.machineId === s.machineId && l.provider === s.provider)) continue;
       const result = read(s);
       const reason = !result ? '正在读取额度…' : result === 'failed' ? '额度读取失败' :
@@ -480,7 +498,8 @@ export class ProjectBoard {
     const notes = [...missing.values()];
     if (unavailable.length) notes.push(unavailable.join('、') + ' 未提供额度数据');
     set('quota', quotaHtml(limits) + (notes.length ? `<div class="mu-quota-note">${notes.join('　')}</div>` : ''));
-    refreshUsage.disabled = requested.some(s => !read(s));
+    refreshUsage.disabled = targets.length ? targets.every(m => this.quota.status(m.id) === 'loading')
+      : requested.some(s => !read(s));
     if (usageOpen) {
       const report = usageReport(scope, read, Date.now(), []);
       set('usage', !this.synced && this.loading ? '<div class="mu-note">等待读取会话列表…</div>'
